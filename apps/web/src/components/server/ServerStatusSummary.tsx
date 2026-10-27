@@ -1,5 +1,6 @@
-import { Box, Grid, Stack, Typography } from '@mui/material';
-import type { NetworkSummary } from '../../features/servers/types/liveServers';
+import { Box, ButtonBase, Grid, Stack, Typography } from '@mui/material';
+import { alpha } from '@mui/material/styles';
+import type { LiveServer, NetworkSummary } from '../../features/servers/types/liveServers';
 import { GlassPanel, StatusDot } from '../common/GlassPanel';
 import { getStatusColour } from '../../utils/format';
 import { woaTokens } from '../../theme/tokens';
@@ -8,6 +9,7 @@ import { formatRelativeTime } from '../../features/servers/utils/time';
 type ServerStatusSummaryProps = {
   networkName: string;
   summary: NetworkSummary;
+  servers: LiveServer[];
   lastSuccessfulPoll: string | null;
   nowMs?: number;
 };
@@ -15,6 +17,7 @@ type ServerStatusSummaryProps = {
 export function ServerStatusSummary({
   networkName,
   summary,
+  servers,
   lastSuccessfulPoll,
   nowMs = Date.now(),
 }: ServerStatusSummaryProps): JSX.Element {
@@ -27,6 +30,17 @@ export function ServerStatusSummary({
       colour: woaTokens.colours.status.possiblyUpdating,
     },
     { label: 'Offline', value: summary.offline, colour: woaTokens.colours.status.offline },
+  ];
+  const playerCards = [
+    { label: 'Total Players Online', value: summary.currentPlayers, colour: woaTokens.colours.primary.main },
+    ...[
+      { label: 'PvE Players Online', isPve: true, href: '#pve', colour: woaTokens.colours.secondary.main },
+      { label: 'PvP Players Online', isPve: false, href: '#pvp', colour: woaTokens.colours.status.warning },
+    ].map(({ isPve, ...card }) => ({
+      ...card,
+      value: servers.filter((server) => server.isPve === isPve && server.status === 'online')
+        .reduce((sum, server) => sum + (server.players ?? 0), 0),
+    })),
   ];
 
   return (
@@ -43,44 +57,48 @@ export function ServerStatusSummary({
         </Typography>
       </Stack>
 
-      <Grid container spacing={2}>
-        {statusCards.map((card) => (
-          <Grid item xs={6} md={3} key={card.label}>
-            <GlassPanel sx={{ py: 2 }}>
+      <Stack spacing={2}>
+        {[playerCards, statusCards].map((cards, row) => (
+          <Grid container spacing={{ xs: 1, sm: 2 }} key={row}>
+        {cards.map((card) => {
+          const panel = (
+            <GlassPanel sx={{ py: 2, px: { xs: 1.25, sm: 3 }, height: '100%', width: '100%' }}>
               <Stack spacing={1}>
                 <StatusDot colour={card.colour} />
                 <Typography variant="h4" sx={{ color: card.colour }}>
                   {card.value}
                 </Typography>
-                <Typography variant="body2" color="text.secondary">
+                <Typography variant="body2" color="text.secondary" sx={{ fontSize: { xs: '0.7rem', sm: '0.875rem' }, overflowWrap: 'anywhere' }}>
                   {card.label}
                 </Typography>
               </Stack>
             </GlassPanel>
+          );
+          return (
+            <Grid item xs={row === 0 ? 4 : 3} key={card.label}>
+              {'href' in card ? (
+                <ButtonBase
+                  href={card.href}
+                  aria-label={`View ${card.label.startsWith('PvE') ? 'PvE' : 'PvP'} servers`}
+                  sx={{
+                    width: '100%',
+                    height: '100%',
+                    textAlign: 'left',
+                    borderRadius: `${woaTokens.radius.md}px`,
+                    '&:hover > div': { borderColor: card.colour, bgcolor: alpha(card.colour, 0.12) },
+                    '&.Mui-focusVisible': { outline: `2px solid ${card.colour}`, outlineOffset: 3 },
+                  }}
+                >
+                  {panel}
+                </ButtonBase>
+              ) : panel}
+            </Grid>
+          );
+        })}
+
           </Grid>
         ))}
-
-        <Grid item xs={12}>
-          <GlassPanel sx={{ py: 2 }}>
-            <Stack
-              direction={{ xs: 'column', sm: 'row' }}
-              spacing={1.5}
-              alignItems={{ xs: 'flex-start', sm: 'center' }}
-              justifyContent="space-between"
-            >
-              <Stack direction="row" spacing={1.5} alignItems="center">
-                <StatusDot colour={woaTokens.colours.secondary.main} />
-                <Typography variant="body2" color="text.secondary">
-                  Total Players Online
-                </Typography>
-              </Stack>
-              <Typography variant="h4" sx={{ color: woaTokens.colours.secondary.main }}>
-                {summary.currentPlayers}
-              </Typography>
-            </Stack>
-          </GlassPanel>
-        </Grid>
-      </Grid>
+      </Stack>
     </Box>
   );
 }
