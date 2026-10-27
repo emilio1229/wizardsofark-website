@@ -202,3 +202,9 @@ YouTube embed example:
 ```
 
 Rebuild or redeploy the web app after adding new static files so they are included in the built site.
+
+### Live server storage
+
+The browser keeps live server API responses in the Redux RTK Query cache and refreshes every 60 seconds and on Socket.IO updates. The API proxies ArkStatus using its private credentials and keeps its monitor state, recent transitions, poll health, and up to 28 days of hourly activity aggregates in process memory. Live monitoring no longer reads or writes SQL server tables. Each API instance polls independently; history resets on restart. Existing SQL server/history tables are left intact but unused.
+
+Map image paths remain in PostgreSQL (`ArkMap.imagePath`) and are loaded through `/api/v1/maps` for server cards and details. The server page groups known modes into PVE and PVP with online player counts for each, while retaining the overall online count. Unknown modes remain visible separately and count toward the overall total.

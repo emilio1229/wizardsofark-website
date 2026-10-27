@@ -12,7 +12,6 @@ Full guide: [docs/CONTENT.md](../../../docs/CONTENT.md)
 | Supreme Wizard (Emilio) | `emilio.png` |
 | Arcane Technomancer (B1R0N) | `b1r0n.png` |
 | High Wizard (Panda) | `panda.png` |
-| High Wizard (Rin) | `rin.png` |
 | High Wizard (Doxo) | `doxo.png` |
 
 Then update `avatar` / `portrait` paths in `src/data/council.ts` if you use a new filename.

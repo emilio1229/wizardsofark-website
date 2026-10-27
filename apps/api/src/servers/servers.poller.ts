@@ -1,27 +1,24 @@
 import {
-  Inject,
   Injectable,
   Logger,
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { LOCK_STORE, type LockStore } from '../redis/lock-store.interface';
 import { ServersGateway } from './servers.gateway';
 import { ServersService } from './servers.service';
 
-const POLL_LOCK_KEY = 'arkstatus:poll';
 
 @Injectable()
 export class ServersPoller implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ServersPoller.name);
+  private polling = false;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly serversService: ServersService,
     private readonly serversGateway: ServersGateway,
     private readonly configService: ConfigService,
-    @Inject(LOCK_STORE) private readonly lockStore: LockStore,
   ) {}
 
   onModuleInit(): void {
@@ -44,12 +41,12 @@ export class ServersPoller implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runOnce(): Promise<void> {
-    const acquired = await this.lockStore.acquire(POLL_LOCK_KEY, 55_000);
-    if (!acquired) {
+    if (this.polling) {
       this.logger.warn('Skipping overlapping ArkStatus poll');
       return;
     }
 
+    this.polling = true;
     try {
       const result = await this.serversService.pollOnce();
       if (result.ok) {
@@ -69,7 +66,7 @@ export class ServersPoller implements OnModuleInit, OnModuleDestroy {
     } catch (error) {
       this.logger.error('Unexpected ArkStatus poller failure', error instanceof Error ? error.stack : undefined);
     } finally {
-      await this.lockStore.release(POLL_LOCK_KEY);
+      this.polling = false;
     }
   }
 }

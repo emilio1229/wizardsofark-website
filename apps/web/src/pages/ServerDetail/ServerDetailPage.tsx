@@ -14,7 +14,7 @@ import {
 import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import { Link as RouterLink, useParams } from 'react-router-dom';
-import { getMapById } from '../../api/servers';
+import { useGetMapsQuery } from '../../store/api/apiSlice';
 import { GlassPanel, StatusDot } from '../../components/common/GlassPanel';
 import { PlayerCount } from '../../components/server/PlayerCount';
 import { useServer, useServerActivity } from '../../hooks/useApi';
@@ -36,7 +36,8 @@ function ServerDetailPage(): JSX.Element {
 
   const server = data?.status === 'success' ? data.data : null;
   const activity = activityData?.status === 'success' ? activityData.data : null;
-  const map = server ? getMapById(server.mapId) : undefined;
+  const { data: maps } = useGetMapsQuery();
+  const map = maps?.find((entry) => entry.id === server?.mapId);
 
   const joinAddress = useMemo(() => {
     if (!server) {
@@ -103,7 +104,7 @@ function ServerDetailPage(): JSX.Element {
         sx={{
           position: 'relative',
           minHeight: { xs: 280, md: 360 },
-          backgroundImage: map ? `url(${map.image})` : undefined,
+          backgroundImage: map?.imagePath ? `url(${map.imagePath})` : undefined,
           backgroundSize: 'cover',
           backgroundPosition: 'center',
           backgroundColor: 'background.elevated',

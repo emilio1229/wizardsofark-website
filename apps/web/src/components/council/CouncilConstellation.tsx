@@ -44,7 +44,7 @@ export function CouncilConstellation({
   const positions = useMemo(
     () =>
       members.map((member, index) => {
-        const angle = getMemberAngle(member, index, members.length);
+        const angle = getMemberAngle(index, members.length);
         const point = polarToCartesian(center, center, ringRadius, angle);
         return { member, angle, ...point };
       }),

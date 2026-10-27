@@ -2,8 +2,7 @@ import { Avatar, Box, Stack, Typography } from '@mui/material';
 import { alpha } from '@mui/material/styles';
 import { AnimatePresence, motion } from 'framer-motion';
 import type { CouncilMember } from '../../types/council';
-import { FantasyDivider, GlassPanel, StatusDot } from '../common/GlassPanel';
-import { formatCouncilStatus } from '../../utils/councilLayout';
+import { FantasyDivider, GlassPanel } from '../common/GlassPanel';
 import { woaTokens } from '../../theme/tokens';
 import { usePrefersReducedMotion } from '../../hooks/usePrefersReducedMotion';
 
@@ -14,12 +13,6 @@ type CouncilMemberPanelProps = {
 export function CouncilMemberPanel({ member }: CouncilMemberPanelProps): JSX.Element {
   const reducedMotion = usePrefersReducedMotion();
   const colour = member.energyColor;
-  const statusColour =
-    member.status === 'online'
-      ? woaTokens.colours.status.online
-      : member.status === 'offline'
-        ? woaTokens.colours.status.offline
-        : woaTokens.colours.status.warning;
 
   return (
     <GlassPanel
@@ -116,14 +109,6 @@ export function CouncilMemberPanel({ member }: CouncilMemberPanelProps): JSX.Ele
               </Stack>
             </Box>
 
-            {member.status ? (
-              <Box>
-                <Typography variant="caption" sx={{ color: colour, letterSpacing: '0.14em', display: 'block', mb: 0.75 }}>
-                  Status
-                </Typography>
-                <StatusDot colour={statusColour} label={formatCouncilStatus(member.status)} pulse={member.status === 'online'} />
-              </Box>
-            ) : null}
           </Stack>
         </motion.div>
       </AnimatePresence>

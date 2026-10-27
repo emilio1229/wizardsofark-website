@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type {
   ActivityCell,
@@ -11,8 +11,6 @@ import type {
   ServerStatus,
 } from '@woa/shared';
 import type { AppConfiguration } from '../config/configuration';
-import { PrismaService } from '../database/prisma.service';
-import { CACHE_STORE, type CacheStore } from '../redis/cache-store.interface';
 import {
   observeServerStatus,
   shouldRecordTransition,
@@ -34,7 +32,6 @@ import {
   summarisePlayers,
 } from './utils/player-stats';
 
-const SERVERS_CACHE_KEY = 'servers:network-payload';
 
 export type PollOnceResult = {
   ok: boolean;
@@ -47,12 +44,14 @@ export type PollOnceResult = {
 @Injectable()
 export class ServersService {
   private readonly logger = new Logger(ServersService.name);
+  private readonly servers = new Map<string, KnownServerRecord>();
+  private readonly transitions = new Map<string, StatusTransitionRecord[]>();
+  private readonly meta = new Map<string, string>();
+  private readonly activity = new Map<string, Map<string, { dow: number; hour: number; players: number; utilization: number; utilizationSamples: number; samples: number; capturedAt: number }>>();
 
   constructor(
-    private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
     @Inject(SERVER_PROVIDER) private readonly serverProvider: ServerProvider,
-    @Optional() @Inject(CACHE_STORE) private readonly cacheStore?: CacheStore,
   ) {}
 
   private get config(): AppConfiguration {
@@ -106,33 +105,19 @@ export class ServersService {
       const matched = await this.serverProvider.fetchServers();
       const changes = await this.applySuccessfulPoll(matched, now);
       await this.setPollSuccess(now);
-      await this.invalidateCache();
       return { ok: true, matched: matched.length, skipped: 0, changes };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown server poll failure';
       const health = await this.getPollHealth();
       await this.setPollFailure(now, message, health.consecutiveFailures + 1);
       // Critical: do not mutate per-server statuses on master-list failure.
-      await this.invalidateCache();
       this.logger.error(`Server poll failed; retaining prior server states: ${message}`);
       return { ok: false, matched: 0, skipped: 0, error: message, changes: [] };
     }
   }
 
   async getServersPayload(now = new Date()): Promise<ServersNetworkResponse> {
-    const ttl = this.config.cacheTtlSeconds;
-    if (this.cacheStore && ttl > 0) {
-      const cached = await this.cacheStore.get<ServersNetworkResponse>(SERVERS_CACHE_KEY);
-      if (cached) {
-        return cached;
-      }
-    }
-
-    const payload = await this.buildPayload(now);
-    if (this.cacheStore && ttl > 0) {
-      await this.cacheStore.set(SERVERS_CACHE_KEY, payload, ttl);
-    }
-    return payload;
+    return this.buildPayload(now);
   }
 
   async getServerById(id: string, now = new Date()): Promise<LiveServer | null> {
@@ -170,21 +155,22 @@ export class ServersService {
     const until = new Date();
     const since = new Date(until.getTime() - windowDays * 24 * 60 * 60 * 1000);
 
-    // Bucket in UTC so the client can shift cells into the visitor's timezone.
-    // EXTRACT(DOW) is 0=Sunday, matching the client's getDay().
-    const rows = await this.prisma.$queryRaw<
-      { dow: number; hour: number; avg_players: number; avg_util: number | null; samples: bigint }[]
-    >`
-      SELECT
-        EXTRACT(DOW FROM "capturedAt")::int AS dow,
-        EXTRACT(HOUR FROM "capturedAt")::int AS hour,
-        AVG("players")::float AS avg_players,
-        AVG(CASE WHEN "maxPlayers" > 0 THEN "players"::float / "maxPlayers" END)::float AS avg_util,
-        COUNT(*) AS samples
-      FROM "ServerSnapshot"
-      WHERE "serverId" = ${id} AND "capturedAt" >= ${since}
-      GROUP BY 1, 2
-    `;
+    const buckets = new Map<string, { dow: number; hour: number; players: number; utilization: number; utilizationSamples: number; samples: number }>();
+    for (const sample of this.activity.get(id)?.values() ?? []) {
+      if (sample.capturedAt < since.getTime()) continue;
+      const key = `${sample.dow}:${sample.hour}`;
+      const bucket = buckets.get(key) ?? { dow: sample.dow, hour: sample.hour, players: 0, utilization: 0, utilizationSamples: 0, samples: 0 };
+      bucket.players += sample.players;
+      bucket.utilization += sample.utilization;
+      bucket.utilizationSamples += sample.utilizationSamples;
+      bucket.samples += sample.samples;
+      buckets.set(key, bucket);
+    }
+    const rows = [...buckets.values()].map((bucket) => ({
+      dow: bucket.dow, hour: bucket.hour, samples: bucket.samples,
+      avg_players: bucket.players / bucket.samples,
+      avg_util: bucket.utilizationSamples ? bucket.utilization / bucket.utilizationSamples : null,
+    }));
 
     const byKey = new Map(rows.map((r) => [`${Number(r.dow)}:${Number(r.hour)}`, r]));
     const cells: ActivityCell[] = [];
@@ -248,10 +234,6 @@ export class ServersService {
     };
   }
 
-  private async invalidateCache(): Promise<void> {
-    await this.cacheStore?.del(SERVERS_CACHE_KEY);
-  }
-
   private async applySuccessfulPoll(
     liveServers: ParsedServer[],
     now: Date,
@@ -291,7 +273,7 @@ export class ServersService {
 
   /**
    * Remove servers that have been absent from the source for longer than the
-   * retention window, keeping the database aligned with what the upstream API
+   * retention window, keeping the in-memory monitor aligned with what the upstream API
    * actually returns. Only ever called from the successful-poll path so a
    * transient upstream failure can never delete live servers.
    */
@@ -302,22 +284,12 @@ export class ServersService {
     }
 
     const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
-    // Guard against rows that were never seen (lastSeen null) by falling back
-    // to lastChecked, which every poll writes.
-    const { count } = await this.prisma.arkServer.deleteMany({
-      where: {
-        currentStatus: 'offline',
-        OR: [
-          { lastSeen: { lt: cutoff } },
-          { lastSeen: null, lastChecked: { lt: cutoff } },
-        ],
-      },
-    });
-
-    if (count > 0) {
-      this.logger.log(
-        `Pruned ${count} retired server(s) not seen for ${retentionDays} day(s)`,
-      );
+    for (const [id, server] of this.servers) {
+      if (server.currentStatus === 'offline' && (server.lastSeen ?? server.lastChecked) < cutoff) {
+        this.servers.delete(id);
+        this.transitions.delete(id);
+        this.activity.delete(id);
+      }
     }
   }
 
@@ -552,119 +524,12 @@ export class ServersService {
     return 'unavailable';
   }
 
-  private mapServerRow(row: {
-    id: string;
-    sessionId: string | null;
-    name: string;
-    sessionName: string | null;
-    mapName: string | null;
-    mapDisplayName: string;
-    mapId: string;
-    ip: string;
-    gamePort: number;
-    queryPort: number | null;
-    firstSeen: Date;
-    lastSeen: Date | null;
-    lastChecked: Date;
-    currentStatus: string;
-    previousStatus: string | null;
-    players: number | null;
-    maxPlayers: number | null;
-    version: string | null;
-    ping: number | null;
-    clusterId: string | null;
-    isPve: boolean | null;
-    missingSince: Date | null;
-    createdAt: Date;
-    updatedAt: Date;
-  }): KnownServerRecord {
-    return {
-      id: row.id,
-      sessionId: row.sessionId,
-      name: row.name,
-      sessionName: row.sessionName,
-      mapName: row.mapName,
-      mapDisplayName: row.mapDisplayName,
-      mapId: row.mapId,
-      ip: row.ip,
-      gamePort: row.gamePort,
-      queryPort: row.queryPort,
-      firstSeen: row.firstSeen,
-      lastSeen: row.lastSeen,
-      lastChecked: row.lastChecked,
-      currentStatus: row.currentStatus as ServerStatus,
-      previousStatus: (row.previousStatus as ServerStatus | null) ?? null,
-      players: row.players,
-      maxPlayers: row.maxPlayers,
-      version: row.version,
-      ping: row.ping,
-      clusterId: row.clusterId,
-      isPve: row.isPve,
-      missingSince: row.missingSince,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
   private async listServers(): Promise<KnownServerRecord[]> {
-    const rows = await this.prisma.arkServer.findMany();
-    return rows.map((row) => this.mapServerRow(row));
+    return [...this.servers.values()];
   }
 
   private async upsertServer(record: KnownServerRecord): Promise<void> {
-    await this.prisma.arkServer.upsert({
-      where: { id: record.id },
-      create: {
-        id: record.id,
-        sessionId: record.sessionId,
-        name: record.name,
-        sessionName: record.sessionName,
-        mapName: record.mapName,
-        mapDisplayName: record.mapDisplayName,
-        mapId: record.mapId,
-        ip: record.ip,
-        gamePort: record.gamePort,
-        queryPort: record.queryPort,
-        firstSeen: record.firstSeen,
-        lastSeen: record.lastSeen,
-        lastChecked: record.lastChecked,
-        currentStatus: record.currentStatus,
-        previousStatus: record.previousStatus,
-        players: record.players,
-        maxPlayers: record.maxPlayers,
-        version: record.version,
-        ping: record.ping,
-        clusterId: record.clusterId,
-        isPve: record.isPve,
-        missingSince: record.missingSince,
-        createdAt: record.createdAt,
-        updatedAt: record.updatedAt,
-      },
-      update: {
-        sessionId: record.sessionId,
-        name: record.name,
-        sessionName: record.sessionName,
-        mapName: record.mapName,
-        mapDisplayName: record.mapDisplayName,
-        mapId: record.mapId,
-        ip: record.ip,
-        gamePort: record.gamePort,
-        queryPort: record.queryPort,
-        firstSeen: record.firstSeen,
-        lastSeen: record.lastSeen,
-        lastChecked: record.lastChecked,
-        currentStatus: record.currentStatus,
-        previousStatus: record.previousStatus,
-        players: record.players,
-        maxPlayers: record.maxPlayers,
-        version: record.version,
-        ping: record.ping,
-        clusterId: record.clusterId,
-        isPve: record.isPve,
-        missingSince: record.missingSince,
-        updatedAt: record.updatedAt,
-      },
-    });
+    this.servers.set(record.id, record);
   }
 
   private async insertTransition(input: {
@@ -674,73 +539,35 @@ export class ServersService {
     observedAt: Date;
     note?: string | null;
   }): Promise<void> {
-    await this.prisma.statusTransition.create({
-      data: {
-        serverId: input.serverId,
-        fromStatus: input.fromStatus,
-        toStatus: input.toStatus,
-        observedAt: input.observedAt,
-        note: input.note ?? null,
-      },
-    });
+    const history = this.transitions.get(input.serverId) ?? [];
+    history.unshift({ ...input, id: 0, note: input.note ?? null });
+    this.transitions.set(input.serverId, history.slice(0, 12));
   }
 
-  private async listTransitionsForServers(
-    serverIds: string[],
-    limitPerServer = 12,
-  ): Promise<Map<string, StatusTransitionRecord[]>> {
-    const result = new Map<string, StatusTransitionRecord[]>();
-    if (serverIds.length === 0) {
-      return result;
-    }
-
-    const rows = await this.prisma.statusTransition.findMany({
-      where: { serverId: { in: serverIds } },
-      orderBy: [{ observedAt: 'desc' }, { id: 'desc' }],
-    });
-
-    for (const row of rows) {
-      const list = result.get(row.serverId) ?? [];
-      if (list.length >= limitPerServer) {
-        continue;
-      }
-      list.push({
-        id: row.id,
-        serverId: row.serverId,
-        fromStatus: (row.fromStatus as ServerStatus | null) ?? null,
-        toStatus: row.toStatus as ServerStatus,
-        observedAt: row.observedAt,
-        note: row.note,
-      });
-      result.set(row.serverId, list);
-    }
-
-    return result;
+  private async listTransitionsForServers(serverIds: string[]): Promise<Map<string, StatusTransitionRecord[]>> {
+    return new Map(serverIds.map((id) => [id, this.transitions.get(id) ?? []]));
   }
 
   private async writeSnapshot(server: KnownServerRecord): Promise<void> {
-    await this.prisma.serverSnapshot.create({
-      data: {
-        serverId: server.id,
-        players: server.players,
-        maxPlayers: server.maxPlayers,
-        status: server.currentStatus,
-        capturedAt: server.lastChecked,
-      },
-    });
+    const at = server.lastChecked;
+    const samples = this.activity.get(server.id) ?? new Map();
+    const key = at.toISOString().slice(0, 13);
+    const bucket = samples.get(key) ?? { dow: at.getUTCDay(), hour: at.getUTCHours(), players: 0, utilization: 0, utilizationSamples: 0, samples: 0, capturedAt: at.getTime() };
+    const utilization = calculatePlayerUtilization(server.players, server.maxPlayers);
+    bucket.players += server.currentStatus === 'online' ? server.players ?? 0 : 0;
+    bucket.utilization += server.currentStatus === 'online' ? utilization ?? 0 : 0;
+    bucket.utilizationSamples += utilization === null ? 0 : 1;
+    bucket.samples += 1;
+    samples.set(key, bucket);
+    const cutoff = at.getTime() - 28 * 24 * 60 * 60 * 1000;
+    for (const [hour, sample] of samples) {
+      if (sample.capturedAt < cutoff) samples.delete(hour);
+    }
+    this.activity.set(server.id, samples);
   }
 
   private async getPollHealth(): Promise<PollHealth> {
-    const keys = [
-      'last_attempt_at',
-      'last_successful_poll_at',
-      'last_error',
-      'consecutive_failures',
-    ];
-    const rows = await this.prisma.pollMeta.findMany({
-      where: { key: { in: keys } },
-    });
-    const map = new Map(rows.map((row) => [row.key, row.value]));
+    const map = this.meta;
 
     return {
       lastAttemptAt: fromIso(map.get('last_attempt_at')),
@@ -770,11 +597,7 @@ export class ServersService {
   }
 
   private async setMeta(key: string, value: string): Promise<void> {
-    await this.prisma.pollMeta.upsert({
-      where: { key },
-      create: { key, value },
-      update: { value },
-    });
+    this.meta.set(key, value);
   }
 }
 

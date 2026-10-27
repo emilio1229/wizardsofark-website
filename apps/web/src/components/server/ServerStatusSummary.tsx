@@ -71,7 +71,7 @@ export function ServerStatusSummary({
               <Stack direction="row" spacing={1.5} alignItems="center">
                 <StatusDot colour={woaTokens.colours.secondary.main} />
                 <Typography variant="body2" color="text.secondary">
-                  Players Online
+                  Total Players Online
                 </Typography>
               </Stack>
               <Typography variant="h4" sx={{ color: woaTokens.colours.secondary.main }}>

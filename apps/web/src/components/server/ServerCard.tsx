@@ -14,7 +14,7 @@ import ArrowForwardIosIcon from '@mui/icons-material/ArrowForwardIos';
 import { Link as RouterLink } from 'react-router-dom';
 import type { LiveServer } from '../../features/servers/types/liveServers';
 import { formatConnection, formatRelativeTime, formatUtilization } from '../../features/servers/utils/time';
-import { getMapById } from '../../api/servers';
+import { useGetMapsQuery } from '../../store/api/apiSlice';
 import { formatPlayerCount, formatStatusLabel, getStatusColour } from '../../utils/format';
 import { StatusDot } from '../common/GlassPanel';
 import { MapArtwork } from './MapArtwork';
@@ -46,7 +46,8 @@ function statusGlow(status: LiveServer['status'], reducedMotion: boolean): strin
 }
 
 export function ServerCard({ server, nowMs = Date.now() }: ServerCardProps): JSX.Element {
-  const map = getMapById(server.mapId);
+  const { data: maps } = useGetMapsQuery();
+  const map = maps?.find((entry) => entry.id === server.mapId);
   const statusColour = getStatusColour(server.status);
   const reducedMotion = usePrefersReducedMotion();
   const players = server.players ?? 0;
@@ -92,7 +93,7 @@ export function ServerCard({ server, nowMs = Date.now() }: ServerCardProps): JSX
         to={`/servers/${encodeURIComponent(server.id)}`}
         sx={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'stretch' }}
       >
-        <MapArtwork src={map?.image} alt={server.map} height={{ xs: 140, md: 160 }} label={server.map} />
+        <MapArtwork src={map?.imagePath ?? undefined} alt={server.map} height={{ xs: 140, md: 160 }} label={server.map} />
         <CardContent sx={{ flexGrow: 1, pt: 1.5 }}>
           <Stack spacing={1.25}>
             <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={1}>

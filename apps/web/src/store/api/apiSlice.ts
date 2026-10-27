@@ -139,6 +139,7 @@ export const apiSlice = createApi({
     getServersNetwork: builder.query<ServersNetworkResponse, void>({
       query: () => '/servers',
       providesTags: ['Servers'],
+      keepUnusedDataFor: 3600,
     }),
     getServerById: builder.query<ServerDetail | null, string>({
       query: (id) => `/servers/${encodeURIComponent(id)}`,

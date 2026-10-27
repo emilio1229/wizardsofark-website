@@ -12,6 +12,11 @@ function ServersPage(): JSX.Element {
   const nowMs = useRelativeClock(1000);
   const network = data?.status === 'success' ? data.data : null;
   const servers = network?.servers ?? [];
+  const groups = [
+    { label: 'PVE', servers: servers.filter((server) => server.isPve === true) },
+    { label: 'PVP', servers: servers.filter((server) => server.isPve === false) },
+    { label: 'Unknown mode', servers: servers.filter((server) => server.isPve == null) },
+  ];
   const showStaleWarning =
     isError ||
     data?.status === 'error' ||
@@ -91,12 +96,29 @@ function ServersPage(): JSX.Element {
           </Grid>
         ) : null}
 
-        {servers.map((server) => (
-          <Grid item xs={12} sm={6} lg={3} key={server.id}>
-            <ServerCard server={server} nowMs={nowMs} />
-          </Grid>
-        ))}
+
       </Grid>
+      {!isLoading && groups.map((group) => (
+        group.label === 'Unknown mode' && group.servers.length === 0 ? null : (
+          <Box component="section" key={group.label} sx={{ mt: 4 }}>
+            <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 2 }}>
+              <Typography variant="h4">{group.label} Servers</Typography>
+              <Typography color="text.secondary">
+                {group.servers.filter((server) => server.status === 'online').reduce((sum, server) => sum + (server.players ?? 0), 0)} players online · {group.servers.length} servers
+              </Typography>
+            </Stack>
+            <Grid container spacing={2.5}>
+              {group.servers.map((server) => (
+                <Grid item xs={12} sm={6} lg={3} key={server.id}>
+                  <ServerCard server={server} nowMs={nowMs} />
+                </Grid>
+              ))}
+            </Grid>
+            {group.servers.length === 0 && <Typography color="text.secondary">No {group.label} servers are currently available.</Typography>}
+          </Box>
+        )
+      ))}
+
     </Container>
   );
 }
