@@ -1,98 +1,44 @@
-import {
-  Body,
-  Controller,
-  Get,
-  Param,
-  Post,
-  Query,
-  Req,
-  Res,
-} from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { TrustedOriginGuard } from './trusted-origin.guard';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
-import { CreateInvitationDto } from './auth.dto';
-import { AuthService, OAUTH_STATE_COOKIE, SESSION_COOKIE } from './auth.service';
+import { LoginDto } from './auth.dto';
+import { AuthService, SESSION_COOKIE, SESSION_SECONDS } from './auth.service';
 
 @Controller('auth')
+@UseGuards(TrustedOriginGuard)
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly auth: AuthService) {}
 
-  @Get('discord')
-  startDiscord(@Query('invite') invite: string | undefined, @Res() response: Response): void {
-    const { url, state } = this.authService.getDiscordAuthorizationUrl(invite);
-    response.setHeader(
-      'Set-Cookie',
-      `${OAUTH_STATE_COOKIE}=${encodeURIComponent(state)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600`,
-    );
-    response.redirect(url);
-  }
-
-  @Get('discord/callback')
-  async discordCallback(
-    @Query('code') code: string | undefined,
-    @Query('state') state: string | undefined,
-    @Req() request: Request,
-    @Res() response: Response,
-  ): Promise<void> {
-    const storedState = this.readCookie(request, OAUTH_STATE_COOKIE);
-    const result = await this.authService.completeDiscordLogin(code ?? '', state ?? '', storedState);
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:5173';
-    response.setHeader('Set-Cookie', [
-      `${SESSION_COOKIE}=${result.sessionToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`,
-      `${OAUTH_STATE_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
-    ]);
-    response.redirect(`${frontendUrl}/`);
-  }
-
-  @Get('dev')
-  async localDevLogin(@Res() response: Response): Promise<void> {
-    const result = await this.authService.createLocalDevSession();
-    const frontendUrl = process.env.FRONTEND_URL ?? 'http://localhost:5173';
-    response.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE}=${result.sessionToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`,
-    );
-    response.redirect(`${frontendUrl}/`);
+  @Post('login')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  async login(@Res({ passthrough: true }) res: Response, @Body() body: LoginDto) {
+    const result = await this.auth.login(body.username, body.password);
+    res.cookie(SESSION_COOKIE, result.token, { ...this.cookieOptions(), maxAge: SESSION_SECONDS * 1000 });
+    return result.user;
   }
 
   @Get('me')
-  getCurrentUser(@Req() request: Request) {
-    return this.authService.getUserFromSession(this.readCookie(request, SESSION_COOKIE));
+  @Header('Cache-Control', 'private, no-store')
+  current(@Req() req: Request) {
+    return this.auth.getUserFromSession(this.readSession(req));
   }
 
   @Post('logout')
-  async logout(@Req() request: Request, @Res() response: Response): Promise<void> {
-    await this.authService.logout(this.readCookie(request, SESSION_COOKIE));
-    response.setHeader(
-      'Set-Cookie',
-      `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
-    );
-    response.status(204).send();
+  @HttpCode(204)
+  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    await this.auth.logout(this.readSession(req));
+    res.clearCookie(SESSION_COOKIE, this.cookieOptions());
   }
 
-  @Post('invitations')
-  createInvitation(@Req() request: Request, @Body() body: CreateInvitationDto) {
-    return this.authService.createInvitation(
-      this.readCookie(request, SESSION_COOKIE),
-      body.roleId,
-      body.expiresInDays,
-    );
+  private readSession(req: Request) {
+    return req.headers.cookie?.split(';').map((part) => part.trim())
+      .find((part) => part.startsWith(SESSION_COOKIE + '='))?.slice(SESSION_COOKIE.length + 1);
   }
 
-  @Post('invitations/:id/revoke')
-  async revokeInvitation(@Req() request: Request, @Param('id') id: string): Promise<void> {
-    await this.authService.revokeInvitation(
-      this.readCookie(request, SESSION_COOKIE),
-      id,
-    );
-  }
-
-  private readCookie(request: Request, name: string): string | undefined {
-    const header = request.headers.cookie ?? '';
-    const value = header
-      .split(';')
-      .map((part) => part.trim())
-      .find((part) => part.startsWith(`${name}=`))
-      ?.slice(name.length + 1);
-    return value ? decodeURIComponent(value) : undefined;
+  private cookieOptions() {
+    return { httpOnly: true, sameSite: 'lax' as const, secure: process.env.NODE_ENV === 'production', path: '/' };
   }
 }

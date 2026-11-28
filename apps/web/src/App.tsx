@@ -15,7 +15,8 @@ const MediaPage = lazy(() => import('./pages/Community/MediaPage'));
 const ShopPage = lazy(() => import('./pages/Shop/ShopPage'));
 const RulesPage = lazy(() => import('./pages/Rules/RulesPage'));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage'));
-const DiscordAuthPage = lazy(() => import('./pages/Auth/DiscordAuthPage'));
+const HuntPage = lazy(() => import('./pages/Events/HuntPage'));
+const AdminEventsPage = lazy(() => import('./pages/Admin/AdminEventsPage'));
 const AdminPage = lazy(() => import('./pages/Admin/AdminPage'));
 
 function RouteFallback(): JSX.Element {
@@ -33,8 +34,9 @@ function App(): JSX.Element {
       <Suspense fallback={<RouteFallback />}>
         <Routes>
           <Route element={<AppLayout />}>
-            <Route path="auth/discord" element={<DiscordAuthPage />} />
             <Route path="admin" element={<AdminPage />} />
+            <Route path="admin/events" element={<AdminEventsPage />} />
+            <Route path="events/:slug" element={<HuntPage />} />
             <Route index element={<HomePage />} />
             <Route path="servers" element={<ServersPage />} />
             <Route path="servers/:serverId" element={<ServerDetailPage />} />

@@ -1,0 +1,1 @@
+ALTER TABLE "HuntEvent" ADD COLUMN "deletedAt" TIMESTAMP(3);

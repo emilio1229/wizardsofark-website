@@ -24,6 +24,7 @@ export const navLinks: NavLinkItem[] = [
   { label: 'Servers', to: '/servers' },
   { label: 'The Council', to: '/council' },
   { label: 'Community', to: '/community' },
+  { label: 'Events', to: '/community/events' },
   { label: 'Shop', to: '/shop' },
   { label: 'Rules', to: '/rules' },
 ];

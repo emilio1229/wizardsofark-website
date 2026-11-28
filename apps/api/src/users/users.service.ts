@@ -1,10 +1,19 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../database/prisma.service';
+import { Prisma } from '@prisma/client';
+import { canonicalUsername, hashPassword } from '../auth/password';
 import { AuthService } from '../auth/auth.service';
 
+const accountSelect = {
+  id: true, username: true, loginName: true, status: true, createdAt: true,
+  role: { select: { id: true, name: true } },
+} as const;
+const permissionSelect = { permissions: { include: { permission: true } } } as const;
+
 export const PERMISSION_OPTIONS = [
+  { key: 'events.manage', label: 'Manage events', description: 'Configure events and review reward claims.' },
   { key: 'site.admin.access', label: 'Site administration', description: 'Open the Site Admin area.' },
-  { key: 'users.manage', label: 'Manage users', description: 'View users and assign roles.' },
+  { key: 'users.manage', label: 'Manage users', description: 'Create, edit, delete and assign roles to users.' },
   { key: 'roles.manage', label: 'Manage roles', description: 'Create, edit, and delete roles.' },
   { key: 'servers.manage', label: 'Manage servers', description: 'Manage server content and settings.' },
   { key: 'council.manage', label: 'Manage council', description: 'Manage council content.' },
@@ -35,49 +44,101 @@ export class UsersService {
     await this.requirePermission(sessionToken, 'users.manage');
     return this.prisma.user.findMany({
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        discordId: true,
-        username: true,
-        email: true,
-        status: true,
-        createdAt: true,
-        role: {
-          select: {
-            id: true,
-            name: true,
-          },
-        },
-      },
+      select: accountSelect,
     });
   }
 
-  async assignUserRole(
-    sessionToken: string | undefined,
-    userId: string,
-    roleId: string | null,
-  ) {
-    await this.requirePermission(sessionToken, 'users.manage');
-    if (roleId) {
-      const role = await this.prisma.role.findUnique({ where: { id: roleId } });
-      if (!role) {
-        throw new ForbiddenException('Role not found');
-      }
+  async createUser(token: string | undefined, username: string, password: string) {
+    await this.manager(token);
+    const passwordHash = await hashPassword(password);
+    try {
+      return await this.prisma.user.create({
+        data: { username, loginName: canonicalUsername(username), passwordHash, status: 'ACTIVE' },
+        select: accountSelect,
+      });
+    } catch (error) {
+      this.handleUnique(error);
     }
-    return this.prisma.user.update({
-      where: { id: userId },
-      data: {
-        roleId,
-        status: roleId ? 'ACTIVE' : 'PENDING',
-      },
-      select: {
-        id: true,
-        discordId: true,
-        username: true,
-        status: true,
-        role: { select: { id: true, name: true } },
-      },
+  }
+
+  async editUser(token: string | undefined, id: string, username: string, password?: string) {
+    await this.manager(token);
+    const passwordHash = password === undefined ? undefined : await hashPassword(password);
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const actor = await this.lockManager(tx, token);
+        const target = await this.lockUser(tx, id);
+        this.assertRoleAccess(actor, target.role);
+        if (!target.passwordHash && !passwordHash) throw new ConflictException('Set a password to enable this account');
+        const updated = await tx.user.update({
+          where: { id }, select: accountSelect,
+          data: { username, loginName: canonicalUsername(username), passwordHash, ...(target.status === 'PENDING' && { status: 'ACTIVE' }) },
+        });
+        if (passwordHash) await tx.authSession.deleteMany({ where: { userId: id } });
+        return updated;
+      });
+    } catch (error) {
+      this.handleUnique(error);
+    }
+  }
+
+  async deleteUser(token: string | undefined, id: string) {
+    await this.prisma.$transaction(async (tx) => {
+      const actor = await this.lockManager(tx, token);
+      if (actor.id === id) throw new ForbiddenException('You cannot delete your own account');
+      const target = await this.lockUser(tx, id);
+      this.assertRoleAccess(actor, target.role);
+      // Legacy invitation rows reference the account directly.
+      await tx.invitation.deleteMany({ where: { OR: [{ createdBy: id }, { userId: id }] } });
+      await tx.user.delete({ where: { id } });
     });
+  }
+
+  async assignUserRole(token: string | undefined, id: string, roleId: string | null) {
+    return this.prisma.$transaction(async (tx) => {
+      const actor = await this.lockManager(tx, token);
+      if (actor.id === id) throw new ForbiddenException('You cannot change your own role');
+      const target = await this.lockUser(tx, id);
+      this.assertRoleAccess(actor, target.role);
+      const next = roleId && await tx.role.findUnique({ where: { id: roleId }, include: permissionSelect });
+      if (roleId && !next) throw new NotFoundException('Role not found');
+      this.assertRoleAccess(actor, next || null);
+      return tx.user.update({ where: { id }, data: { roleId }, select: accountSelect });
+    });
+  }
+
+  private async lockManager(tx: Prisma.TransactionClient, token: string | undefined) {
+    await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(771380640)`;
+    return this.manager(token, tx);
+  }
+
+  private async manager(token: string | undefined, tx?: Prisma.TransactionClient) {
+    const actor = await this.authService.getUserFromSession(token, tx);
+    if (actor.role !== 'admin' && !actor.permissions.includes('users.manage')) throw new ForbiddenException();
+    return actor;
+  }
+
+  private async lockUser(tx: Prisma.TransactionClient, id: string) {
+    const [row] = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "User" WHERE id = ${id}::uuid FOR UPDATE`;
+    if (!row) throw new NotFoundException('User not found');
+    return tx.user.findUniqueOrThrow({ where: { id }, include: { role: { include: permissionSelect } } });
+  }
+
+  private assertRoleAccess(
+    actor: { role: string | null; permissions: string[] },
+    role: { name: string; permissions: { permission: { key: string } }[] } | null,
+  ) {
+    if (actor.role !== 'admin' && role && (role.name === 'admin' ||
+        role.permissions.some(({ permission }) => !actor.permissions.includes(permission.key)))) {
+      throw new ForbiddenException('This role requires additional permissions');
+    }
+  }
+
+  private handleUnique(error: unknown): never {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new ConflictException('Username is already in use');
+    }
+    throw error;
   }
 
   async createRole(
@@ -86,7 +147,9 @@ export class UsersService {
     description: string | undefined,
     permissionKeys: string[],
   ) {
-    await this.requirePermission(sessionToken, 'roles.manage');
+    const actor = await this.authService.getUserFromSession(sessionToken);
+    if (actor.role !== 'admin' && (!actor.permissions.includes('roles.manage') ||
+        permissionKeys.some((key) => !actor.permissions.includes(key)))) throw new ForbiddenException();
     const permissions = await this.resolvePermissions(permissionKeys);
     return this.prisma.role.create({
       data: {
@@ -105,9 +168,14 @@ export class UsersService {
     roleId: string,
     permissionKeys: string[],
   ) {
-    await this.requirePermission(sessionToken, 'roles.manage');
+    const actor = await this.authService.getUserFromSession(sessionToken);
+    if (actor.role !== 'admin' && (!actor.permissions.includes('roles.manage') ||
+        permissionKeys.some((key) => !actor.permissions.includes(key)))) throw new ForbiddenException();
     const permissions = await this.resolvePermissions(permissionKeys);
     return this.prisma.$transaction(async (transaction) => {
+      const role = await transaction.role.findUnique({ where: { id: roleId }, include: permissionSelect });
+      if (!role) throw new NotFoundException('Role not found');
+      this.assertRoleAccess(actor, role);
       await transaction.rolePermission.deleteMany({ where: { roleId } });
       return transaction.role.update({
         where: { id: roleId },

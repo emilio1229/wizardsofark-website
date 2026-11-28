@@ -1,307 +1,99 @@
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  UnauthorizedException,
-} from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Injectable, OnModuleInit, UnauthorizedException } from '@nestjs/common';
+import { createHash, randomBytes } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
+import { canonicalUsername, hashPassword, passwordMatches, usernamePattern } from './password';
 
-const SESSION_COOKIE = 'woa_session';
-const OAUTH_STATE_COOKIE = 'woa_oauth_state';
-const SESSION_DAYS = 30;
+export const SESSION_COOKIE = 'woa_session';
+export const SESSION_SECONDS = 30 * 24 * 60 * 60;
+const roleWithPermissions = { include: { permissions: { include: { permission: true } } } } as const;
 
-type DiscordProfile = {
-  id: string;
-  username: string;
-  global_name?: string | null;
-  email?: string | null;
-};
-
-type AuthUser = {
-  id: string;
-  discordId: string | null;
-  username: string | null;
-  role: string | null;
-  permissions: string[];
-};
-
-@Injectable()
-export class AuthService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly config: ConfigService,
-  ) {}
-
-  getDiscordAuthorizationUrl(invitationToken: string | undefined): {
-    url: string;
-    state: string;
-  } {
-    const state = randomBytes(32).toString('hex');
-    const params = new URLSearchParams({
-      client_id: this.config.getOrThrow<string>('discordClientId'),
-      redirect_uri: this.config.getOrThrow<string>('discordRedirectUri'),
-      response_type: 'code',
-      scope: 'identify email',
-      state,
-    });
-
-    return {
-      url: `https://discord.com/oauth2/authorize?${params.toString()}`,
-      state,
-    };
-  }
-
-  async completeDiscordLogin(
-    code: string,
-    state: string,
-    storedState: string | undefined,
-  ): Promise<{ sessionToken: string; user: AuthUser }> {
-    if (!storedState || !this.constantTimeEqual(state, storedState.split('.')[0])) {
-      throw new UnauthorizedException('Invalid Discord OAuth state');
-    }
-
-    const profile = await this.exchangeDiscordCode(code);
-    const adminIds = this.config.get<string[]>('authAdminDiscordIds', []);
-    const isBootstrapAdmin = adminIds.includes(profile.id);
-
-    const existing = await this.prisma.user.findUnique({
-      where: { discordId: profile.id },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-
-    if (existing?.status === 'DISABLED') {
-      throw new ForbiddenException('This account has been disabled');
-    }
-
-    const user = existing
-      ? await this.prisma.user.update({
-          where: { id: existing.id },
-          data: {
-            username: profile.global_name ?? profile.username,
-            email: profile.email,
-            ...(isBootstrapAdmin
-              ? { status: 'ACTIVE', roleId: await this.ensureAdminRole() }
-              : {}),
-          },
-          include: { role: { include: { permissions: { include: { permission: true } } } } },
-        })
-      : await this.prisma.user.create({
-          data: {
-            discordId: profile.id,
-            username: profile.global_name ?? profile.username,
-            email: profile.email,
-            status: isBootstrapAdmin ? 'ACTIVE' : 'PENDING',
-            roleId: isBootstrapAdmin ? await this.ensureAdminRole() : undefined,
-          },
-          include: { role: { include: { permissions: { include: { permission: true } } } } },
-        });
-
-    const sessionToken = randomBytes(32).toString('hex');
-    await this.prisma.authSession.create({
-      data: {
-        tokenHash: this.hash(sessionToken),
-        userId: user.id,
-        expiresAt: this.daysFromNow(SESSION_DAYS),
-      },
-    });
-
-    return { sessionToken, user: this.toUser(user) };
-  }
-
-  async createLocalDevSession(): Promise<{ sessionToken: string; user: AuthUser }> {
-    if (!this.config.get<boolean>('authLocalBypass')) {
-      throw new ForbiddenException('Local auth bypass is disabled');
-    }
-
-    const roleId = await this.ensureAdminRole();
-    const user = await this.prisma.user.upsert({
-      where: { discordId: 'local-dev-admin' },
-      create: {
-        discordId: 'local-dev-admin',
-        username: 'Local Dev Admin',
-        email: 'local-dev@thewizardsofark.local',
-        status: 'ACTIVE',
-        roleId,
-      },
-      update: {
-        username: 'Local Dev Admin',
-        email: 'local-dev@thewizardsofark.local',
-        status: 'ACTIVE',
-        roleId,
-      },
-      include: { role: { include: { permissions: { include: { permission: true } } } } },
-    });
-
-    const sessionToken = randomBytes(32).toString('hex');
-    await this.prisma.authSession.create({
-      data: {
-        tokenHash: this.hash(sessionToken),
-        userId: user.id,
-        expiresAt: this.daysFromNow(SESSION_DAYS),
-      },
-    });
-
-    return { sessionToken, user: this.toUser(user) };
-  }
-
-  async getUserFromSession(sessionToken: string | undefined): Promise<AuthUser> {
-    if (!sessionToken) {
-      throw new UnauthorizedException('Authentication required');
-    }
-    const session = await this.prisma.authSession.findUnique({
-      where: { tokenHash: this.hash(sessionToken) },
-      include: {
-        user: { include: { role: { include: { permissions: { include: { permission: true } } } } } },
-      },
-    });
-    if (!session || session.expiresAt <= new Date() || session.user.status !== 'ACTIVE') {
-      throw new UnauthorizedException('Session expired');
-    }
-    return this.toUser(session.user);
-  }
-
-  async logout(sessionToken: string | undefined): Promise<void> {
-    if (sessionToken) {
-      await this.prisma.authSession.deleteMany({
-        where: { tokenHash: this.hash(sessionToken) },
-      });
-    }
-  }
-
-  async hasPermission(sessionToken: string | undefined, permissionKey: string): Promise<boolean> {
-    try {
-      const user = await this.getUserFromSession(sessionToken);
-      return user.role === 'admin' || user.permissions.includes(permissionKey);
-    } catch {
-      return false;
-    }
-  }
-
-  async hasAnyPermission(sessionToken: string | undefined, permissionKeys: string[]): Promise<boolean> {
-    try {
-      const user = await this.getUserFromSession(sessionToken);
-      return user.role === 'admin' || permissionKeys.some((key) => user.permissions.includes(key));
-    } catch {
-      return false;
-    }
-  }
-
-  async createInvitation(
-    sessionToken: string | undefined,
-    roleId: string,
-    expiresInDays: number,
-  ): Promise<{ url: string; expiresAt: Date }> {
-    const user = await this.getUserFromSession(sessionToken);
-    if (user.role !== 'admin') {
-      throw new ForbiddenException('Administrator access required');
-    }
-    const role = await this.prisma.role.findUnique({ where: { id: roleId } });
-    if (!role) {
-      throw new BadRequestException('Role not found');
-    }
-
-    const token = randomBytes(32).toString('hex');
-    const expiresAt = this.daysFromNow(expiresInDays);
-    await this.prisma.invitation.create({
-      data: {
-        tokenHash: this.hash(token),
-        roleId,
-        createdBy: user.id,
-        expiresAt,
-      },
-    });
-    const frontendUrl = this.config.getOrThrow<string>('frontendUrl');
-    return { url: `${frontendUrl}/auth/discord?invite=${token}`, expiresAt };
-  }
-
-  async revokeInvitation(sessionToken: string | undefined, id: string): Promise<void> {
-    const user = await this.getUserFromSession(sessionToken);
-    if (user.role !== 'admin') {
-      throw new ForbiddenException('Administrator access required');
-    }
-    await this.prisma.invitation.updateMany({
-      where: { id, usedAt: null },
-      data: { revokedAt: new Date() },
-    });
-  }
-
-  private async exchangeDiscordCode(code: string): Promise<DiscordProfile> {
-    const body = new URLSearchParams({
-      client_id: this.config.getOrThrow<string>('discordClientId'),
-      client_secret: this.config.getOrThrow<string>('discordClientSecret'),
-      grant_type: 'authorization_code',
-      code,
-      redirect_uri: this.config.getOrThrow<string>('discordRedirectUri'),
-    });
-    const tokenResponse = await fetch('https://discord.com/api/oauth2/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body,
-    });
-    if (!tokenResponse.ok) {
-      throw new UnauthorizedException('Discord authorization failed');
-    }
-    const tokens = (await tokenResponse.json()) as { access_token?: string };
-    if (!tokens.access_token) {
-      throw new UnauthorizedException('Discord authorization failed');
-    }
-    const profileResponse = await fetch('https://discord.com/api/users/@me', {
-      headers: { Authorization: `Bearer ${tokens.access_token}` },
-    });
-    if (!profileResponse.ok) {
-      throw new UnauthorizedException('Discord profile lookup failed');
-    }
-    return (await profileResponse.json()) as DiscordProfile;
-  }
-
-  private async findUsableInvitation(token: string) {
-    return this.prisma.invitation.findFirst({
-      where: {
-        tokenHash: this.hash(token),
-        usedAt: null,
-        revokedAt: null,
-        expiresAt: { gt: new Date() },
-      },
-    });
-  }
-
-  private async ensureAdminRole(): Promise<string> {
-    const role = await this.prisma.role.upsert({
-      where: { name: 'admin' },
-      create: { name: 'admin', description: 'Full site administration' },
-      update: {},
-    });
-    return role.id;
-  }
-
-  private toUser(user: {
-    id: string;
-    discordId: string | null;
-    username: string | null;
-    role: { name: string; permissions: { permission: { key: string } }[] } | null;
-  }): AuthUser {
-    return {
-      id: user.id,
-      discordId: user.discordId,
-      username: user.username,
-      role: user.role?.name ?? null,
-      permissions: user.role?.permissions.map(({ permission }) => permission.key) ?? [],
-    };
-  }
-
-  private hash(value: string): string {
-    return createHash('sha256').update(value).digest('hex');
-  }
-
-  private daysFromNow(days: number): Date {
-    return new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-  }
-
-  private constantTimeEqual(left: string, right: string): boolean {
-    return left.length === right.length && this.hash(left) === this.hash(right);
-  }
+function tokenHash(token: string) {
+  return createHash('sha256').update(token).digest('hex');
 }
 
-export { OAUTH_STATE_COOKIE, SESSION_COOKIE };
+function accountView(user: Prisma.UserGetPayload<{ include: { role: typeof roleWithPermissions } }>) {
+  return {
+    id: user.id,
+    username: user.username,
+    role: user.role?.name ?? null,
+    permissions: user.role?.permissions.map(({ permission }) => permission.key) ?? [],
+  };
+}
+
+@Injectable()
+export class AuthService implements OnModuleInit {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async onModuleInit() {
+    const username = process.env.AUTH_BOOTSTRAP_USERNAME?.trim();
+    const password = process.env.AUTH_BOOTSTRAP_PASSWORD;
+    if (!username && !password) return;
+    if (!username || !usernamePattern.test(username) || !password || password.length < 12 || password.length > 128) {
+      throw new Error('Invalid administrator bootstrap configuration');
+    }
+    const passwordHash = await hashPassword(password);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(771380640)`;
+      if (await tx.user.count({ where: { status: 'ACTIVE', passwordHash: { not: null }, role: { name: 'admin' } } })) return;
+      const role = await tx.role.upsert({
+        where: { name: 'admin' }, update: {}, create: { name: 'admin', description: 'Full site administration' },
+      });
+      const loginName = canonicalUsername(username);
+      if (await tx.user.findUnique({ where: { loginName }, select: { id: true } })) {
+        throw new Error('Administrator bootstrap username is already taken');
+      }
+      await tx.user.create({ data: { username, loginName, passwordHash, status: 'ACTIVE', roleId: role.id } });
+    });
+  }
+
+  async login(username: string, password: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { loginName: canonicalUsername(username) }, include: { role: roleWithPermissions },
+    });
+    if (!(await passwordMatches(password, user?.passwordHash)) || !user || user.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Invalid username or password');
+    }
+    const token = randomBytes(32).toString('hex');
+    await this.prisma.$transaction(async (tx) => {
+      const [current] = await tx.$queryRaw<{ passwordHash: string | null; status: string }[]>
+        `SELECT "passwordHash", status FROM "User" WHERE id = ${user.id}::uuid FOR UPDATE`;
+      if (!current || current.passwordHash !== user.passwordHash || current.status !== 'ACTIVE') {
+        throw new UnauthorizedException('Invalid username or password');
+      }
+      await tx.authSession.create({
+        data: { userId: user.id, tokenHash: tokenHash(token), expiresAt: new Date(Date.now() + SESSION_SECONDS * 1000) },
+      });
+    });
+    return { token, user: accountView(user) };
+  }
+
+  async getUserFromSession(token: string | undefined, db: Prisma.TransactionClient = this.prisma) {
+    if (!token) throw new UnauthorizedException('Authentication required');
+    const session = await db.authSession.findUnique({
+      where: { tokenHash: tokenHash(token) },
+      include: { user: { include: { role: roleWithPermissions } } },
+    });
+    if (!session || session.expiresAt <= new Date() || session.user.status !== 'ACTIVE' || !session.user.passwordHash) {
+      throw new UnauthorizedException('Session expired');
+    }
+    return accountView(session.user);
+  }
+
+  async logout(token: string | undefined) {
+    if (token) await this.prisma.authSession.deleteMany({ where: { tokenHash: tokenHash(token) } });
+  }
+
+  async hasPermission(token: string | undefined, permission: string) {
+    return this.hasAnyPermission(token, [permission]);
+  }
+
+  async hasAnyPermission(token: string | undefined, permissions: string[]) {
+    try {
+      const user = await this.getUserFromSession(token);
+      return user.role === 'admin' || permissions.some((permission) => user.permissions.includes(permission));
+    } catch {
+      return false;
+    }
+  }
+}

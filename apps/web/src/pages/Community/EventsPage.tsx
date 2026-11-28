@@ -7,6 +7,8 @@ import { SectionHeader } from '../../components/common/GlassPanel';
 import { communityEvents } from '../../data/community';
 import { woaTokens } from '../../theme/tokens';
 
+import HuntPromotion from '../Events/HuntPromotion';
+
 function EventsPage(): JSX.Element {
   return (
     <>
@@ -27,6 +29,8 @@ function EventsPage(): JSX.Element {
         <Button component={RouterLink} to="/community" startIcon={<ArrowBackIcon />} sx={{ mb: 3 }}>
           Back to Community
         </Button>
+
+        <HuntPromotion archive />
 
         <SectionHeader
           eyebrow="Event Archive"

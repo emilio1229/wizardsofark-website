@@ -10,6 +10,8 @@ datasource db {
 model User {
   id        String     @id @default(uuid()) @db.Uuid
   discordId String?    @unique
+  loginName String?    @unique
+  passwordHash String?
   username  String?
   email     String?
   roleId    String?    @db.Uuid
@@ -194,4 +196,98 @@ model PollMeta {
   key       String   @id
   value     String
   updatedAt DateTime @updatedAt
+}
+
+enum HuntStatus {
+  DRAFT
+  SCHEDULED
+  ACTIVE
+  CLOSED
+  ARCHIVED
+}
+
+enum HuntClaimStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+  REWARDED
+}
+
+model HuntEvent {
+  id               String     @id @default(uuid()) @db.Uuid
+  slug             String     @unique
+  title            String
+  chapter          String
+  description      String
+  riddle           String
+  rules            String[]
+  verificationHash String?
+  deletedAt        DateTime?
+  reward           String
+  startsAt         DateTime?
+  endsAt           DateTime?
+  status           HuntStatus @default(DRAFT)
+  maximumWinners   Int
+  ticketUrl        String?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+  claims           HuntClaim[]
+  failures         HuntFailure[]
+  audit            HuntAudit[]
+}
+
+model HuntClaim {
+  id                String          @id @default(uuid()) @db.Uuid
+  eventId           String          @db.Uuid
+  code              String          @unique
+  accountId         String
+  accountUsername   String?
+  discordUsername   String?
+  awaitingDiscordUsername Boolean @default(false)
+  verifiedAt        DateTime        @default(now())
+  status            HuntClaimStatus @default(PENDING_REVIEW)
+  ticketReference   String?
+  ticketSubmittedAt DateTime?
+  characterName     String?
+  tribeName         String?
+  adminNotes        String?
+  reviewerId        String?         @db.Uuid
+  reviewedAt        DateTime?
+  rewardedAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  event             HuntEvent       @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  audit             HuntAudit[]
+
+  @@unique([eventId, accountId])
+  @@index([eventId, status, ticketSubmittedAt])
+  @@index([eventId, verifiedAt])
+}
+
+model HuntFailure {
+  id        BigInt   @id @default(autoincrement())
+  eventId   String   @db.Uuid
+  accountId String
+  ipHash    String
+  createdAt DateTime @default(now())
+  event     HuntEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, accountId, createdAt])
+  @@index([eventId, ipHash, createdAt])
+  @@index([eventId, createdAt])
+}
+
+model HuntAudit {
+  id        BigInt    @id @default(autoincrement())
+  eventId   String    @db.Uuid
+  claimId   String?   @db.Uuid
+  actorId   String    @db.Uuid
+  action    String
+  changes   Json
+  createdAt DateTime  @default(now())
+  event     HuntEvent @relation(fields: [eventId], references: [id], onDelete: Restrict)
+  claim     HuntClaim? @relation(fields: [claimId], references: [id], onDelete: Restrict)
+
+  @@index([eventId, createdAt])
+  @@index([claimId, createdAt])
 }

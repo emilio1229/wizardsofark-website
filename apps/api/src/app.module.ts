@@ -9,6 +9,7 @@ import configuration from './config/configuration';
 import { validateEnv } from './config/env.validation';
 import { CouncilModule } from './council/council.module';
 import { PrismaModule } from './database/prisma.module';
+import { HuntsModule } from './events/hunts.module';
 import { HealthModule } from './health/health.module';
 import { MapsModule } from './maps/maps.module';
 import { RedisModule } from './redis/redis.module';
@@ -36,6 +37,7 @@ import { UsersModule } from './users/users.module';
     CouncilModule,
     AuthModule,
     UsersModule,
+    HuntsModule,
   ],
   providers: [
     { provide: APP_FILTER, useClass: HttpExceptionFilter },

@@ -23,6 +23,11 @@ async function bootstrap(): Promise<void> {
   const corsOrigin = config.get<string>('corsOrigin', '*');
   const frontendUrl = config.get<string>('frontendUrl', 'http://localhost:5173');
 
+  // Enable only for a deployment with a known, enforced proxy chain.
+  const proxyHops = Number(process.env.TRUST_PROXY_HOPS ?? 0);
+  if (Number.isSafeInteger(proxyHops) && proxyHops > 0) {
+    app.getHttpAdapter().getInstance().set('trust proxy', proxyHops);
+  }
   app.use(helmet());
   app.enableCors({
     origin:
@@ -30,6 +35,7 @@ async function bootstrap(): Promise<void> {
         ? true
         : corsOrigin.split(',').map((value) => value.trim()).concat(frontendUrl),
     credentials: true,
+    exposedHeaders: ['Retry-After'],
   });
 
   app.useGlobalPipes(

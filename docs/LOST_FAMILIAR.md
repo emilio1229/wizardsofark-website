@@ -1,0 +1,29 @@
+# The Lost Familiar
+
+The hunt runs in the existing NestJS API and React site. PostgreSQL stores the event, claims, rolling verification failures and administrator audit records. The migration creates Chapter I as a draft with the public inscription and rules, one winner, and no credentials, reward text, dates or Discord destination.
+
+## Deploy and open the hunt
+
+1. Generate a stable secret with `openssl rand -hex 32`. Set it as `HUNT_HMAC_KEY` in the **API runtime's secret store** on every replica. Keep it out of Vite, committed files, build arguments and logs. The API keeps one event-specific keyed digest for the ordered code set. Re-enter the codes for each event if the key changes. Existing claim codes remain valid.
+2. Verify that `FRONTEND_URL` is the exact public website origin for the production frontend, including its scheme. The event API uses it to check the Origin header on writes. Use HTTPS and serve the web and API on the same origin or same-site custom domains so the existing SameSite=Lax session cookie works on API requests. The existing Nginx frontend supports same-origin proxying with `VITE_API_URL=/api/v1` and `API_UPSTREAM` pointing to the API. Set up password accounts using the [website account guide](WEBSITE_ACCOUNTS.md). Players submit without signing in. An HttpOnly browser cookie supports rate limiting. The first correct submission completes the event and reserves the claim. The claimant must submit their Discord username from the winning browser to receive the claim code. That code is shown once, so they should copy it before refreshing or leaving.
+3. If the API is behind a reverse proxy, set `TRUST_PROXY_HOPS` to the actual fixed hop count from the client to Express. Set this only when every allowed request passes through the enforced proxy chain and incoming forwarded headers cannot be forged to bypass it. Leave it unset for direct access. Verify Express sees distinct client IPs behind the production ingress. API replicas should have synchronized clocks.
+4. Deploy the API and web with the existing pipeline. The API startup script runs Prisma migrations. If running startup manually, generate the client and run `yarn workspace @woa/api exec prisma migrate deploy` with the intended database configuration before starting the API. The migration adds the `HuntEvent`, `HuntClaim`, `HuntFailure` and `HuntAudit` tables and their indexes.
+5. Sign in as an administrator or a user with `events.manage`. Open **Site Admin → Manage events and claims**, select **The Lost Familiar**, and enter the four confidential codes from the event brief in order. All claims use the shared [WoA ticket channel](https://discord.com/channels/1428105944373526610/1436075078428135504). Set the reward text and the UTC start and end dates as needed. Each selected date takes effect at 00:00 UTC, so the end date closes the event at the start of that day. Choose **Scheduled** to open automatically at the start date, or **Active** to accept submissions immediately when no future start date is set.
+6. Confirm the event appears at `/events/lost-familiar` and that the homepage promotion appears when active. Verify anonymous submissions, one-time claim display, the Discord ticket link, and the public completion message. Use a separate staging event with staging codes for a full successful test.
+
+## Review claims
+
+- Use the claim table to find a claim by code, website username or account ID. Match the claim code and Discord username to the claim record and review the evidence. Record the Discord ticket reference, the time the ticket became complete, the character and tribe names, and any review notes.
+- Check all four screenshots before approving. Sort by Discord ticket submission time and resolve any earlier tickets before issuing a reward. Database transactions enforce the winner cap, a single reward record per claim and priority for earlier recorded tickets still awaiting review or reward. The Council must check Discord for any earlier complete ticket that has yet to be entered.
+- Record the reward in the admin panel, and coordinate delivery in Discord. Reward delivery is handled by the Council. The API records changes with the reviewing account and timestamps. Claim exports contain private player and review information.
+- Set the event to **Closed** to stop verification or **Archived** to preserve the chapter in the archive. Use **Delete event** to remove the chapter from the public site. Events marked **Deleted** remain selectable in Event management so administrators can review and export their claims.
+
+## Verify changes
+
+`yarn lint`, `yarn workspace @woa/web typecheck`, `yarn test --runInBand` and `yarn build` run the repository checks. The current lint script is a placeholder.
+
+Set `HUNT_TEST_DATABASE_URL` to a migrated **disposable** PostgreSQL database before running the tests to enable the transaction suite. It exercises real concurrent verification, rate limits, claim retrieval, lifecycle, administrator review and reward issuance. The suite creates and cleans up isolated test events.
+
+For browser acceptance, test the event at phone, tablet and desktop widths. Navigate the event form and admin review with the keyboard, verify labels and status announcements with a screen reader, check reduced-motion behavior, and exercise website sign-in and the clipboard flow over HTTPS.
+
+The automated Chromium smoke test uses the production web build with fixture API responses. After `yarn build:web`, run `node apps/web/tests/lost-familiar.browser.mjs` with Playwright and Chromium available. Set `PLAYWRIGHT_MODULE` to an absolute module location or `CHROMIUM_PATH` to a local Chromium executable if needed. It checks all three viewport sizes, form labels, reduced motion, guest submission without sign-in, verification responses, copying a claim, one-time claim display and lifecycle states.

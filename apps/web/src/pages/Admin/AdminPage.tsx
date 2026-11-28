@@ -1,3 +1,7 @@
+import UserEditor from './UserEditor';
+import { requestJson } from '../../api/request';
+import { useAppDispatch } from '../../store/hooks';
+import { Link } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import {
   Alert,
@@ -19,6 +23,8 @@ import {
   Typography,
 } from '@mui/material';
 import {
+  apiSlice,
+  type SiteUser,
   useAssignUserRoleMutation,
   useCreateRoleMutation,
   useDeleteRoleMutation,
@@ -29,11 +35,15 @@ import {
 } from '../../store/api/apiSlice';
 
 export default function AdminPage(): JSX.Element {
+  const dispatch = useAppDispatch();
+  const [editor, setEditor] = useState<SiteUser | null>();
   const user = useGetCurrentUserQuery(undefined);
-  const isAdmin = user.data?.role === 'admin';
-  const canManageRoles = isAdmin || Boolean(user.data?.permissions.includes('roles.manage'));
-  const canManageUsers = isAdmin || Boolean(user.data?.permissions.includes('users.manage'));
-  const canAccessSiteAdmin = isAdmin || Boolean(user.data?.permissions.some((permission) => [
+  const account = user.isError ? undefined : user.data;
+  const isAdmin = account?.role === 'admin';
+  const canManageRoles = isAdmin || Boolean(account?.permissions.includes('roles.manage'));
+  const canManageUsers = isAdmin || Boolean(account?.permissions.includes('users.manage'));
+  const canManageEvents = isAdmin || Boolean(account?.permissions.includes('events.manage'));
+  const canAccessSiteAdmin = isAdmin || Boolean(account?.permissions.some((permission) => [
     'site.admin.access',
     'roles.manage',
     'users.manage',
@@ -52,7 +62,7 @@ export default function AdminPage(): JSX.Element {
   if (user.isLoading) {
     return <Typography>Loading account...</Typography>;
   }
-  if (!canAccessSiteAdmin) {
+  if (!canAccessSiteAdmin && !canManageEvents) {
     return <Alert severity="error">Administrator access required.</Alert>;
   }
 
@@ -92,12 +102,24 @@ export default function AdminPage(): JSX.Element {
     }
   };
 
+  async function deleteUser(account: SiteUser) {
+    if (!window.confirm('Delete ' + account.username + '?')) return;
+    try {
+      await requestJson('/users/' + account.id, { method: 'DELETE' });
+      dispatch(apiSlice.util.invalidateTags(['Users', 'Roles']));
+      setMessage('User deleted.');
+    } catch (reason) {
+      setMessage(reason instanceof Error ? reason.message : 'User could not be deleted.');
+    }
+  }
+
   return (
     <Stack spacing={4} sx={{ maxWidth: 720, mx: 'auto', py: { xs: 4, md: 8 }, px: 2 }}>
       <Box>
         <Typography variant="h3">Site Admin</Typography>
-        <Typography color="text.secondary">Manage Discord accounts, roles, and permissions.</Typography>
+        <Typography color="text.secondary">Manage website accounts, roles, and permissions.</Typography>
       </Box>
+      {canManageEvents && <Button component={Link} to="/admin/events" variant="outlined" sx={{ alignSelf: 'start' }}>Manage events and claims</Button>}
       {message ? <Alert severity="info">{message}</Alert> : null}
       {canManageRoles ? <Stack spacing={2}>
         <Typography variant="h5">Create role</Typography>
@@ -155,25 +177,36 @@ export default function AdminPage(): JSX.Element {
       </Stack> : null}
       <Divider />
       {canManageUsers ? <Stack spacing={2}>
-        <Typography variant="h5">Discord users</Typography>
+        <Typography variant="h5">Users</Typography>
+        <Button onClick={() => setEditor(null)} variant="contained" sx={{ alignSelf: 'start' }}>Create user</Button>
+        {editor !== undefined && <UserEditor user={editor ?? undefined} close={() => setEditor(undefined)} saved={() => {
+          setEditor(undefined);
+          dispatch(apiSlice.util.invalidateTags(['Users', 'Roles', 'Auth']));
+          setMessage('User saved.');
+        }} />}
+        <Box sx={{ overflowX: 'auto' }}>
         <Table size="small">
-          <TableHead><TableRow><TableCell>Discord user</TableCell><TableCell>Discord ID</TableCell><TableCell>Status</TableCell><TableCell>Assigned role</TableCell></TableRow></TableHead>
+          <TableHead><TableRow><TableCell>Username</TableCell><TableCell>Status</TableCell><TableCell>Assigned role</TableCell><TableCell>Actions</TableCell></TableRow></TableHead>
           <TableBody>
             {users.data?.map((siteUser) => (
               <TableRow key={siteUser.id}>
-                <TableCell>{siteUser.username ?? 'Unnamed Discord user'}</TableCell>
-                <TableCell>{siteUser.discordId ?? '—'}</TableCell>
-                <TableCell>{siteUser.status}</TableCell>
+                <TableCell>{siteUser.username ?? 'Unnamed user'}</TableCell>
+                <TableCell>{siteUser.loginName ? siteUser.status : 'Password setup required'}</TableCell>
                 <TableCell>
-                  <Select size="small" value={siteUser.role?.id ?? ''} displayEmpty onChange={(event) => void handleAssignRole(siteUser.id, event.target.value)}>
-                    <MenuItem value="">Pending / no access</MenuItem>
+                  <Select size="small" disabled={siteUser.id === account?.id} inputProps={{ 'aria-label': 'Role for ' + siteUser.username }} value={siteUser.role?.id ?? ''} displayEmpty onChange={(event) => void handleAssignRole(siteUser.id, event.target.value)}>
+                    <MenuItem value="">No assigned role</MenuItem>
                     {roles.data?.map((role) => <MenuItem key={role.id} value={role.id}>{role.name}</MenuItem>)}
                   </Select>
+                </TableCell>
+                <TableCell>
+                  <Button aria-label={'Edit ' + siteUser.username} onClick={() => setEditor(siteUser)}>Edit</Button>
+                  <Button aria-label={'Delete ' + siteUser.username} color="error" disabled={siteUser.id === account?.id} onClick={() => void deleteUser(siteUser)}>Delete</Button>
                 </TableCell>
               </TableRow>
             ))}
           </TableBody>
         </Table>
+        </Box>
       </Stack> : null}
     </Stack>
   );

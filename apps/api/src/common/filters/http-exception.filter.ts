@@ -34,8 +34,6 @@ export class HttpExceptionFilter implements ExceptionFilter {
         }
       }
       error = error || HttpStatus[statusCode] || 'Error';
-    } else if (exception instanceof Error) {
-      message = exception.message;
     }
 
     response.status(statusCode).json({

@@ -7,6 +7,8 @@ import {
   Divider,
   Drawer,
   IconButton,
+  Menu,
+  MenuItem,
   Stack,
   Toolbar,
   Typography,
@@ -22,8 +24,9 @@ import { NavLink, useLocation } from 'react-router-dom';
 import { features } from '../../config/features';
 import { navLinks, siteMeta } from '../../data/site';
 import { woaTokens } from '../../theme/tokens';
-import { useGetCurrentUserQuery, useLogoutMutation } from '../../store/api/apiSlice';
+import { apiSlice, useGetCurrentUserQuery, useLogoutMutation } from '../../store/api/apiSlice';
 import { useAppDispatch } from '../../store/hooks';
+import { useSignIn } from '../../pages/Auth/SignInProvider';
 import { setAuthUser } from '../../store/slices/authSlice';
 
 export function WoAHeader(): JSX.Element {
@@ -31,13 +34,18 @@ export function WoAHeader(): JSX.Element {
   const { pathname } = useLocation();
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [profileAnchor, setProfileAnchor] = useState<HTMLElement | null>(null);
+  const [logoutError, setLogoutError] = useState(false);
   const scrolled = useScrollTrigger({ disableHysteresis: true, threshold: 24 });
   const dispatch = useAppDispatch();
   const currentUser = useGetCurrentUserQuery(undefined, { skip: !features.account });
-  const [logout] = useLogoutMutation();
-  const canAccessSiteAdmin = currentUser.data?.role === 'admin' || currentUser.data?.permissions.some((permission) => [
+  const account = currentUser.isError ? undefined : currentUser.data;
+  const openSignIn = useSignIn();
+  const [logout, { isLoading: signingOut }] = useLogoutMutation();
+  const canAccessSiteAdmin = account?.role === 'admin' || account?.permissions.some((permission) => [
     'site.admin.access',
     'users.manage',
+    'events.manage',
     'roles.manage',
     'community.media.manage',
   ].includes(permission));
@@ -46,21 +54,20 @@ export function WoAHeader(): JSX.Element {
     : navLinks;
 
   useEffect(() => {
-    if (currentUser.data) {
+    if (account) {
       dispatch({
         type: setAuthUser.type,
         payload: {
-          userId: currentUser.data.id,
-          username: currentUser.data.username,
-          discordId: currentUser.data.discordId,
-          role: currentUser.data.role,
-          permissions: currentUser.data.permissions,
+          userId: account.id,
+          username: account.username,
+          role: account.role,
+          permissions: account.permissions,
         },
       });
     } else if (currentUser.isError) {
       dispatch(setAuthUser(null));
     }
-  }, [currentUser.data, currentUser.isError, dispatch]);
+  }, [account, currentUser.isError, dispatch]);
 
   // Always close the drawer after navigation (header stays mounted across routes).
   useEffect(() => {
@@ -73,6 +80,23 @@ export function WoAHeader(): JSX.Element {
       setMobileOpen(false);
     }
   }, [isMobile]);
+
+  async function signOut() {
+    if (signingOut) return;
+    setLogoutError(false);
+    try {
+      await logout().unwrap();
+      setProfileAnchor(null);
+      if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+        window.location.replace('/');
+        return;
+      }
+      dispatch(setAuthUser(null));
+      dispatch(apiSlice.util.resetApiState());
+    } catch {
+      setLogoutError(true);
+    }
+  }
 
   const closeMobileNav = () => setMobileOpen(false);
   const toggleMobileNav = () => setMobileOpen((open) => !open);
@@ -187,35 +211,54 @@ export function WoAHeader(): JSX.Element {
               </IconButton>
             ) : null}
             {features.account ? (
-              currentUser.data ? (
-                <Button
-                  color="inherit"
-                  onClick={() => void logout()}
-                  aria-label="Sign out"
-                  sx={{ minWidth: 0, p: 0.5, color: 'text.secondary' }}
-                >
-                  <Avatar
-                    sx={{
-                      width: 34,
-                      height: 34,
-                      bgcolor: 'primary.dark',
-                      color: 'text.primary',
-                      fontSize: '0.85rem',
-                      fontWeight: 700,
-                      border: `1px solid ${woaTokens.colours.border.default}`,
-                    }}
+              account ? (
+                <>
+                  <Button
+                    id="profile-menu-button"
+                    color="inherit"
+                    onClick={(event) => { setLogoutError(false); setProfileAnchor(event.currentTarget); }}
+                    aria-label="Profile"
+                    aria-haspopup="menu"
+                    aria-expanded={Boolean(profileAnchor)}
+                    aria-controls={profileAnchor ? 'profile-menu' : undefined}
+                    sx={{ minWidth: 0, p: 0.5, color: 'text.secondary' }}
                   >
-                    {(currentUser.data.username ?? 'D').slice(0, 1).toUpperCase()}
-                  </Avatar>
-                </Button>
+                    <Avatar
+                      sx={{
+                        width: 34,
+                        height: 34,
+                        bgcolor: 'primary.dark',
+                        color: 'text.primary',
+                        fontSize: '0.85rem',
+                        fontWeight: 700,
+                        border: `1px solid ${woaTokens.colours.border.default}`,
+                      }}
+                    >
+                      {(account.username ?? 'D').slice(0, 1).toUpperCase()}
+                    </Avatar>
+                  </Button>
+                  <Menu
+                    anchorEl={profileAnchor}
+                    open={Boolean(profileAnchor)}
+                    onClose={() => setProfileAnchor(null)}
+                    MenuListProps={{ id: 'profile-menu', 'aria-labelledby': 'profile-menu-button' }}
+                  >
+                    {account.username && <Typography component="li" role="presentation" sx={{ px: 2, py: 0.5 }} color="text.secondary">{account.username}</Typography>}
+                    <MenuItem onClick={() => void signOut()} disabled={signingOut}>
+                      {signingOut ? 'Signing out…' : 'Log out'}
+                    </MenuItem>
+                    {logoutError && <Typography component="li" role="alert" color="error.main" sx={{ px: 2, py: 0.5 }}>
+                      Could not log out. Try again.
+                    </Typography>}
+                  </Menu>
+                </>
               ) : (
                 <Button
-                  component={NavLink}
-                  to="/auth/discord"
+                  onClick={openSignIn}
                   size="small"
                   sx={{ color: 'text.secondary', whiteSpace: 'nowrap' }}
                 >
-                  Sign in with Discord
+                  Admin sign in
                 </Button>
               )
             ) : null}

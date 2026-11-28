@@ -1,11 +1,14 @@
-import { IsInt, IsString, Max, Min } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsString, Length, Matches } from 'class-validator';
+import { usernamePattern } from './password';
 
-export class CreateInvitationDto {
+export class LoginDto {
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
   @IsString()
-  roleId!: string;
+  @Matches(usernamePattern)
+  username!: string;
 
-  @IsInt()
-  @Min(1)
-  @Max(30)
-  expiresInDays = 7;
+  @IsString()
+  @Length(1, 128)
+  password!: string;
 }

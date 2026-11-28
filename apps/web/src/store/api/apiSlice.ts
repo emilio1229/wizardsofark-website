@@ -50,7 +50,6 @@ const rawBaseQuery = fetchBaseQuery({
 
 type AuthUser = {
   id: string;
-  discordId: string | null;
   username: string | null;
   role: string | null;
   permissions: string[];
@@ -70,11 +69,10 @@ type PermissionOption = {
   description: string;
 };
 
-type SiteUser = {
+export type SiteUser = {
   id: string;
-  discordId: string | null;
   username: string | null;
-  email: string | null;
+  loginName: string | null;
   status: 'PENDING' | 'ACTIVE' | 'DISABLED';
   createdAt: string;
   role: { id: string; name: string } | null;
@@ -225,7 +223,6 @@ export const apiSlice = createApi({
     }),
     logout: builder.mutation<void, void>({
       query: () => ({ url: '/auth/logout', method: 'POST' }),
-      invalidatesTags: ['Auth'],
     }),
     getRoles: builder.query<Role[], void>({
       query: () => '/users/roles',

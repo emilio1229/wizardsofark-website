@@ -4,6 +4,8 @@ import { siteMeta } from '../../data/site';
 import { PageHero } from '../../components/common/PageHero';
 import { FeatureCard } from '../../components/community/CommunityCards';
 
+import HuntPromotion from '../Events/HuntPromotion';
+
 function HomePage(): JSX.Element {
   return (
     <Box
@@ -27,13 +29,16 @@ function HomePage(): JSX.Element {
         primaryAction={{ label: 'View Servers', href: '/servers' }}
         secondaryAction={{ label: 'Meet the Council', href: '/council' }}
         bottomContent={
-          <Grid container spacing={1.5}>
-            {homeFeatures.map((feature) => (
-              <Grid item xs={6} lg={3} key={feature.id}>
-                <FeatureCard feature={feature} compact />
-              </Grid>
-            ))}
-          </Grid>
+          <Box>
+            <HuntPromotion />
+            <Grid container spacing={1.5}>
+              {homeFeatures.map((feature) => (
+                <Grid item xs={6} lg={3} key={feature.id}>
+                  <FeatureCard feature={feature} compact />
+                </Grid>
+              ))}
+            </Grid>
+          </Box>
         }
       >
         <Typography
