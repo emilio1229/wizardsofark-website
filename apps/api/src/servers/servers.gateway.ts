@@ -33,10 +33,6 @@ export class ServersGateway implements OnGatewayConnection, OnGatewayDisconnect 
   }
 
   async emitMeaningfulChanges(changes: MeaningfulServerChange[]): Promise<void> {
-    if (changes.length === 0) {
-      return;
-    }
-
     const payload = await this.serversService.getServersPayload();
     this.server.emit(WS_EVENTS.SERVERS_UPDATED, payload);
 

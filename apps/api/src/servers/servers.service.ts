@@ -10,11 +10,6 @@ import type {
   ServersNetworkResponse,
   ServerStatus,
 } from '@woa/shared';
-import type { AppConfiguration } from '../config/configuration';
-import {
-  observeServerStatus,
-  shouldRecordTransition,
-} from './engines/server-state.engine';
 import {
   SERVER_PROVIDER,
   type ServerProvider,
@@ -37,6 +32,7 @@ export type PollOnceResult = {
   ok: boolean;
   matched: number;
   skipped: number;
+  rosterChanged?: boolean;
   error?: string;
   changes: MeaningfulServerChange[];
 };
@@ -44,7 +40,7 @@ export type PollOnceResult = {
 @Injectable()
 export class ServersService {
   private readonly logger = new Logger(ServersService.name);
-  private readonly servers = new Map<string, KnownServerRecord>();
+  private servers = new Map<string, KnownServerRecord>();
   private readonly transitions = new Map<string, StatusTransitionRecord[]>();
   private readonly meta = new Map<string, string>();
   private readonly activity = new Map<string, Map<string, { dow: number; hour: number; players: number; utilization: number; utilizationSamples: number; samples: number; capturedAt: number }>>();
@@ -54,53 +50,20 @@ export class ServersService {
     @Inject(SERVER_PROVIDER) private readonly serverProvider: ServerProvider,
   ) {}
 
-  private get config(): AppConfiguration {
+  private get config() {
     return {
-      nodeEnv: this.configService.get<string>('nodeEnv', 'development'),
-      port: this.configService.get<number>('port', 3001),
-      host: this.configService.get<string>('host', '0.0.0.0'),
-      databaseUrl: this.configService.get<string>('databaseUrl', ''),
-      frontendUrl: this.configService.get<string>('frontendUrl', ''),
-      corsOrigin: this.configService.get<string>('corsOrigin', '*'),
-      arkStatusBaseUrl: this.configService.get<string>(
-        'arkStatusBaseUrl',
-        'https://arkstatus.com/api/v1',
-      ),
-      arkStatusApiKey: this.configService.get<string>('arkStatusApiKey', ''),
-      serverNameFilter: this.configService.get<string>(
-        'serverNameFilter',
-        'The Wizards Of Ark',
-      ),
-      arkServerPollIntervalMs: this.configService.get<number>(
-        'arkServerPollIntervalMs',
-        60_000,
-      ),
-      restartingThresholdSeconds: this.configService.get<number>(
-        'restartingThresholdSeconds',
-        180,
-      ),
-      offlineThresholdSeconds: this.configService.get<number>(
-        'offlineThresholdSeconds',
-        600,
-      ),
-      serverRetentionDays: this.configService.get<number>('serverRetentionDays', 5),
-      cacheTtlSeconds: this.configService.get<number>('cacheTtlSeconds', 45),
-      fetchTimeoutMs: this.configService.get<number>('fetchTimeoutMs', 30_000),
-      masterListStaleSeconds: this.configService.get<number>(
-        'masterListStaleSeconds',
-        180,
-      ),
+      serverNameFilter: this.configService.get<string>('serverNameFilter', 'The Wizards Of Ark'),
+      masterListStaleSeconds: this.configService.get<number>('masterListStaleSeconds', 180),
       mapOrder: this.configService.get<string[]>('mapOrder', []),
-      redisUrl: this.configService.get<string | null>('redisUrl', null),
     };
   }
 
   async pollOnce(now = new Date()): Promise<PollOnceResult> {
     try {
       const matched = await this.serverProvider.fetchServers();
-      const changes = await this.applySuccessfulPoll(matched, now);
+      const { changes, rosterChanged } = this.applySuccessfulPoll(matched, now);
       await this.setPollSuccess(now);
-      return { ok: true, matched: matched.length, skipped: 0, changes };
+      return { ok: true, matched: matched.length, skipped: 0, changes, rosterChanged };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown server poll failure';
       const health = await this.getPollHealth();
@@ -229,198 +192,61 @@ export class ServersService {
     };
   }
 
-  private async applySuccessfulPoll(
-    liveServers: ParsedServer[],
-    now: Date,
-  ): Promise<MeaningfulServerChange[]> {
-    const known = await this.listServers();
-    const liveById = new Map(liveServers.map((server) => [server.id, server]));
-    const knownById = new Map(known.map((server) => [server.id, server]));
+  private applySuccessfulPoll(liveServers: ParsedServer[], now: Date) {
+    const current = new Map<string, KnownServerRecord>();
     const changes: MeaningfulServerChange[] = [];
 
     for (const live of liveServers) {
-      const existing = knownById.get(live.id);
-      if (!existing) {
-        const change = await this.createServer(live, now);
-        changes.push(change);
+      if (current.has(live.id)) {
         continue;
       }
-      const change = await this.updateObservedServer(existing, live, true, now);
-      if (change) {
-        changes.push(change);
+
+      const existing = this.servers.get(live.id);
+      const previousStatus = existing?.status ?? null;
+      const previousPlayers = existing?.players ?? null;
+      const record: KnownServerRecord = {
+        ...live,
+        firstSeen: existing?.firstSeen ?? now,
+        lastSeen: live.status === 'online' ? now : existing?.lastSeen ?? null,
+        lastChecked: now,
+        missingSince: live.status === 'offline' ? existing?.missingSince ?? now : null,
+      };
+      current.set(live.id, record);
+
+      if (previousStatus !== live.status) {
+        this.insertTransition({
+          serverId: live.id,
+          fromStatus: previousStatus,
+          toStatus: live.status,
+          observedAt: now,
+          note: 'Reported by ArkStatus',
+        });
+      }
+
+      if (previousStatus !== live.status || previousPlayers !== live.players) {
+        this.writeSnapshot(record);
+        changes.push({
+          serverId: live.id,
+          previousStatus,
+          nextStatus: live.status,
+          previousPlayers,
+          nextPlayers: live.players,
+          discovered: !existing,
+        });
       }
     }
 
-    for (const existing of known) {
-      if (liveById.has(existing.id)) {
-        continue;
-      }
-      const change = await this.updateObservedServer(existing, null, false, now);
-      if (change) {
-        changes.push(change);
-      }
-    }
-
-    await this.pruneRetiredServers(now);
-
-    return changes;
-  }
-
-  /**
-   * Remove servers that have been absent from the source for longer than the
-   * retention window, keeping the in-memory monitor aligned with what the upstream API
-   * actually returns. Only ever called from the successful-poll path so a
-   * transient upstream failure can never delete live servers.
-   */
-  private async pruneRetiredServers(now: Date): Promise<void> {
-    const retentionDays = this.config.serverRetentionDays;
-    if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
-      return;
-    }
-
-    const cutoff = new Date(now.getTime() - retentionDays * 24 * 60 * 60 * 1000);
-    for (const [id, server] of this.servers) {
-      if (server.currentStatus === 'offline' && (server.lastSeen ?? server.lastChecked) < cutoff) {
-        this.servers.delete(id);
+    let rosterChanged = changes.some((change) => change.discovered);
+    for (const id of this.servers.keys()) {
+      if (!current.has(id)) {
+        rosterChanged = true;
         this.transitions.delete(id);
         this.activity.delete(id);
       }
     }
-  }
 
-  private async createServer(
-    live: ParsedServer,
-    now: Date,
-  ): Promise<MeaningfulServerChange> {
-    const record: KnownServerRecord = {
-      id: live.id,
-      sessionId: live.sessionId,
-      name: live.name,
-      sessionName: live.sessionName,
-      mapName: live.mapName,
-      mapDisplayName: live.mapDisplayName,
-      mapId: live.mapId,
-      ip: live.ip,
-      gamePort: live.gamePort,
-      queryPort: live.queryPort,
-      firstSeen: now,
-      lastSeen: now,
-      lastChecked: now,
-      currentStatus: 'online',
-      previousStatus: null,
-      players: live.players,
-      maxPlayers: live.maxPlayers,
-      version: live.version,
-      ping: live.ping,
-      clusterId: live.clusterId,
-      isPve: live.isPve,
-      missingSince: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-
-    await this.upsertServer(record);
-    await this.insertTransition({
-      serverId: record.id,
-      fromStatus: null,
-      toStatus: 'online',
-      observedAt: now,
-      note: 'Discovered in ArkStatus server list',
-    });
-    await this.writeSnapshot(record);
-
-    return {
-      serverId: record.id,
-      previousStatus: null,
-      nextStatus: 'online',
-      previousPlayers: null,
-      nextPlayers: live.players,
-      discovered: true,
-    };
-  }
-
-  private async updateObservedServer(
-    existing: KnownServerRecord,
-    live: ParsedServer | null,
-    present: boolean,
-    now: Date,
-  ): Promise<MeaningfulServerChange | null> {
-    const observation = observeServerStatus({
-      previousStatus: existing.currentStatus,
-      missingSince: existing.missingSince,
-      presentInLatestSuccessfulPoll: present,
-      now,
-      thresholds: {
-        restartingThresholdSeconds: this.config.restartingThresholdSeconds,
-        offlineThresholdSeconds: this.config.offlineThresholdSeconds,
-      },
-    });
-
-    const nextStatus = observation.status;
-    const previousStatus = existing.currentStatus;
-    const previousPlayers = existing.players;
-
-    const updated: KnownServerRecord = {
-      ...existing,
-      lastChecked: now,
-      updatedAt: now,
-      currentStatus: nextStatus,
-      previousStatus: nextStatus !== previousStatus ? previousStatus : existing.previousStatus,
-      missingSince: observation.missingSince,
-    };
-
-    if (live) {
-      updated.sessionId = live.sessionId;
-      updated.name = live.name;
-      updated.sessionName = live.sessionName;
-      updated.mapName = live.mapName;
-      updated.mapDisplayName = live.mapDisplayName;
-      updated.mapId = live.mapId;
-      updated.ip = live.ip;
-      updated.gamePort = live.gamePort;
-      updated.queryPort = live.queryPort;
-      updated.players = live.players;
-      updated.maxPlayers = live.maxPlayers;
-      updated.version = live.version;
-      updated.ping = live.ping;
-      updated.clusterId = live.clusterId;
-      updated.isPve = live.isPve;
-      updated.lastSeen = now;
-    }
-
-    await this.upsertServer(updated);
-
-    if (shouldRecordTransition(previousStatus, nextStatus)) {
-      await this.insertTransition({
-        serverId: existing.id,
-        fromStatus: previousStatus,
-        toStatus: nextStatus,
-        observedAt: now,
-        note: present
-          ? 'Returned in ArkStatus server list'
-          : 'Absent from latest successful ArkStatus poll',
-      });
-    }
-
-    const playersChanged = (updated.players ?? null) !== (previousPlayers ?? null);
-    const statusChanged = nextStatus !== previousStatus;
-
-    if (!statusChanged && !playersChanged) {
-      return null;
-    }
-
-    if (statusChanged || playersChanged) {
-      await this.writeSnapshot(updated);
-    }
-
-    return {
-      serverId: existing.id,
-      previousStatus,
-      nextStatus,
-      previousPlayers,
-      nextPlayers: updated.players,
-      discovered: false,
-    };
+    this.servers = current;
+    return { changes, rosterChanged };
   }
 
   private async buildPayload(now: Date): Promise<ServersNetworkResponse> {
@@ -483,7 +309,7 @@ export class ServersService {
       players: server.players,
       maxPlayers: server.maxPlayers,
       playerUtilization: calculatePlayerUtilization(server.players, server.maxPlayers),
-      status: server.currentStatus,
+      status: server.status,
       version: server.version,
       ping: server.ping,
       clusterId: server.clusterId,
@@ -523,17 +349,13 @@ export class ServersService {
     return [...this.servers.values()];
   }
 
-  private async upsertServer(record: KnownServerRecord): Promise<void> {
-    this.servers.set(record.id, record);
-  }
-
-  private async insertTransition(input: {
+  private insertTransition(input: {
     serverId: string;
     fromStatus: ServerStatus | null;
     toStatus: ServerStatus;
     observedAt: Date;
     note?: string | null;
-  }): Promise<void> {
+  }): void {
     const history = this.transitions.get(input.serverId) ?? [];
     history.unshift({ ...input, id: 0, note: input.note ?? null });
     this.transitions.set(input.serverId, history.slice(0, 12));
@@ -543,14 +365,14 @@ export class ServersService {
     return new Map(serverIds.map((id) => [id, this.transitions.get(id) ?? []]));
   }
 
-  private async writeSnapshot(server: KnownServerRecord): Promise<void> {
+  private writeSnapshot(server: KnownServerRecord): void {
     const at = server.lastChecked;
     const samples = this.activity.get(server.id) ?? new Map();
     const key = at.toISOString().slice(0, 13);
     const bucket = samples.get(key) ?? { dow: at.getUTCDay(), hour: at.getUTCHours(), players: 0, utilization: 0, utilizationSamples: 0, samples: 0, capturedAt: at.getTime() };
     const utilization = calculatePlayerUtilization(server.players, server.maxPlayers);
-    bucket.players += server.currentStatus === 'online' ? server.players ?? 0 : 0;
-    bucket.utilization += server.currentStatus === 'online' ? utilization ?? 0 : 0;
+    bucket.players += server.status === 'online' ? server.players ?? 0 : 0;
+    bucket.utilization += server.status === 'online' ? utilization ?? 0 : 0;
     bucket.utilizationSamples += utilization === null ? 0 : 1;
     bucket.samples += 1;
     samples.set(key, bucket);
@@ -597,16 +419,7 @@ export class ServersService {
 }
 
 export function statusExplanation(status: ServerStatus): string | null {
-  if (status === 'possibly_updating') {
-    return 'Server has not appeared in the ArkStatus server list for several minutes. This may indicate a restart, update, crash or network issue.';
-  }
-  if (status === 'restarting') {
-    return 'Server was recently online but is temporarily absent from the ArkStatus server list. This often indicates a short interruption such as a restart.';
-  }
-  if (status === 'offline') {
-    return 'Server has been absent from the ArkStatus server list beyond the offline threshold. Live presence cannot be confirmed.';
-  }
-  return null;
+  return status === 'offline' ? 'ArkStatus reports this server as offline.' : null;
 }
 
 function fromIso(value: string | null | undefined): Date | null {

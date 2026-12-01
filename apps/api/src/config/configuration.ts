@@ -11,9 +11,6 @@ export type AppConfiguration = {
   arkStatusApiKey: string;
   serverNameFilter: string;
   arkServerPollIntervalMs: number;
-  restartingThresholdSeconds: number;
-  offlineThresholdSeconds: number;
-  serverRetentionDays: number;
   cacheTtlSeconds: number;
   fetchTimeoutMs: number;
   masterListStaleSeconds: number;
@@ -53,9 +50,6 @@ export default (): AppConfiguration => {
     arkStatusApiKey: process.env.ARKSTATUS_API_KEY ?? '',
     serverNameFilter: process.env.SERVER_NAME_FILTER ?? 'The Wizards Of Ark',
     arkServerPollIntervalMs: Number(pollIntervalRaw ?? 60_000),
-    restartingThresholdSeconds: Number(process.env.RESTARTING_THRESHOLD_SECONDS ?? 180),
-    offlineThresholdSeconds: Number(process.env.OFFLINE_THRESHOLD_SECONDS ?? 600),
-    serverRetentionDays: Number(process.env.SERVER_RETENTION_DAYS ?? 5),
     cacheTtlSeconds: Number(process.env.CACHE_TTL_SECONDS ?? 45),
     fetchTimeoutMs: Number(process.env.FETCH_TIMEOUT_MS ?? 30_000),
     masterListStaleSeconds: Number(process.env.MASTER_LIST_STALE_SECONDS ?? 180),

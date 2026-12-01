@@ -19,34 +19,14 @@ export type ParsedServer = {
   ping: number | null;
   clusterId: string | null;
   isPve: boolean | null;
-  sourceLastUpdated: number | null;
+  status: 'online' | 'offline';
 };
 
-export type KnownServerRecord = {
-  id: string;
-  sessionId: string | null;
-  name: string;
-  sessionName: string | null;
-  mapName: string | null;
-  mapDisplayName: string;
-  mapId: string;
-  ip: string;
-  gamePort: number;
-  queryPort: number | null;
+export type KnownServerRecord = ParsedServer & {
   firstSeen: Date;
   lastSeen: Date | null;
   lastChecked: Date;
-  currentStatus: ServerStatus;
-  previousStatus: ServerStatus | null;
-  players: number | null;
-  maxPlayers: number | null;
-  version: string | null;
-  ping: number | null;
-  clusterId: string | null;
-  isPve: boolean | null;
   missingSince: Date | null;
-  createdAt: Date;
-  updatedAt: Date;
 };
 
 export type StatusTransitionRecord = {

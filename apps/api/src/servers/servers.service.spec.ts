@@ -25,16 +25,49 @@ describe('in-memory server monitor', () => {
     expect((await new ServersService(new ConfigService(), provider).getServersPayload(at)).servers).toEqual([]);
   });
 
-  it('excludes missing servers from online player totals and records transitions', async () => {
-    const provider = { fetchServers: jest.fn().mockResolvedValue([server('PVE', 1, 4)]) };
+  it('replaces the old address after a host move and clears an empty roster', async () => {
+    const original = server('PVE', 1, 4);
+    const replacement = server('PVE', 2, 7);
+    const provider = { fetchServers: jest.fn().mockResolvedValue([original]) };
     const service = new ServersService(new ConfigService(), provider);
-    const at = new Date();
-    await service.pollOnce(at);
+
+    await service.pollOnce();
+    provider.fetchServers.mockResolvedValue([replacement]);
+    await service.pollOnce();
+
+    const payload = await service.getServersPayload();
+    expect(payload.servers.map(({ id }) => id)).toEqual([replacement.id]);
+    expect(payload.summary.currentPlayers).toBe(7);
+    expect(await service.getServerById(original.id)).toBeNull();
+
     provider.fetchServers.mockResolvedValue([]);
-    await service.pollOnce(new Date(at.getTime() + 60_000));
+    expect((await service.pollOnce()).rosterChanged).toBe(true);
+    expect((await service.getServersPayload()).servers).toEqual([]);
+  });
+
+  it('keeps distinct addresses returned with the same name, map, and mode', async () => {
+    const first = server('PVE', 1, 4);
+    const second = server('PVE', 2, 7);
+    const provider = { fetchServers: jest.fn().mockResolvedValue([first, second, first]) };
+    const service = new ServersService(new ConfigService(), provider);
+
+    expect((await service.pollOnce()).changes).toHaveLength(2);
+    const payload = await service.getServersPayload();
+    expect(payload.servers.map(({ id }) => id).sort()).toEqual([first.id, second.id].sort());
+    expect(payload.summary.currentPlayers).toBe(11);
+  });
+
+  it('retains returned offline servers and records the reported status transition', async () => {
+    const online = server('PVE', 1, 4);
+    const provider = { fetchServers: jest.fn().mockResolvedValue([online]) };
+    const service = new ServersService(new ConfigService(), provider);
+    await service.pollOnce();
+    provider.fetchServers.mockResolvedValue([{ ...online, status: 'offline' }]);
+    await service.pollOnce();
+
     const payload = await service.getServersPayload();
     expect(payload.summary.currentPlayers).toBe(0);
-    expect(payload.servers[0].status).toBe('restarting');
-    expect(payload.servers[0].statusHistory[0].toStatus).toBe('restarting');
+    expect(payload.servers[0].status).toBe('offline');
+    expect(payload.servers[0].statusHistory[0].toStatus).toBe('offline');
   });
 });

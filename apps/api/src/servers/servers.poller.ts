@@ -50,7 +50,7 @@ export class ServersPoller implements OnModuleInit, OnModuleDestroy {
     try {
       const result = await this.serversService.pollOnce();
       if (result.ok) {
-        if (result.changes.length > 0) {
+        if (result.rosterChanged || result.changes.length > 0) {
           this.logger.log(
             `ArkStatus poll completed: matched=${result.matched} skipped=${result.skipped} changes=${result.changes.length}`,
           );

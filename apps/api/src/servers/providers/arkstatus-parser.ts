@@ -38,18 +38,6 @@ function parseIsPve(raw: ArkStatusServerRaw): boolean | null {
   return null;
 }
 
-/** Parse an ISO 8601 timestamp into epoch seconds (matches the internal field). */
-function parseIsoToEpochSeconds(value: string | undefined): number | null {
-  if (!value || !value.trim()) {
-    return null;
-  }
-  const parsed = Date.parse(value);
-  if (Number.isNaN(parsed)) {
-    return null;
-  }
-  return Math.floor(parsed / 1000);
-}
-
 export function parseArkStatusServer(raw: unknown): ParsedServer | null {
   const parsed = arkStatusServerSchema.safeParse(raw);
   if (!parsed.success) {
@@ -97,9 +85,7 @@ export function parseArkStatusServer(raw: unknown): ParsedServer | null {
     ping: ping !== null && ping > 0 ? ping : null,
     clusterId: null,
     isPve: parseIsPve(record),
-    sourceLastUpdated: parseIsoToEpochSeconds(
-      record.last_updated ?? record.last_seen,
-    ),
+    status: record.status?.trim().toLowerCase() === 'offline' ? 'offline' : 'online',
   };
 }
 

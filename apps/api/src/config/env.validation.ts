@@ -4,17 +4,6 @@ export function validateEnv(config: Record<string, unknown>): Record<string, unk
     throw new Error('Invalid API configuration: DATABASE_URL is required');
   }
 
-  const restarting = Number(config.RESTARTING_THRESHOLD_SECONDS ?? 180);
-  const offline = Number(config.OFFLINE_THRESHOLD_SECONDS ?? 600);
-  if (!Number.isFinite(restarting) || !Number.isFinite(offline)) {
-    throw new Error('Invalid API configuration: status thresholds must be numbers');
-  }
-  if (restarting >= offline) {
-    throw new Error(
-      'Invalid API configuration: RESTARTING_THRESHOLD_SECONDS must be less than OFFLINE_THRESHOLD_SECONDS',
-    );
-  }
-
   const port = config.PORT !== undefined ? Number(config.PORT) : 3001;
   if (!Number.isInteger(port) || port <= 0) {
     throw new Error('Invalid API configuration: PORT must be a positive integer');
@@ -36,13 +25,6 @@ export function validateEnv(config: Record<string, unknown>): Record<string, unk
   if (!arkStatusApiKey) {
     throw new Error(
       'Invalid API configuration: ARKSTATUS_API_KEY is required (ArkStatus is the only server source)',
-    );
-  }
-
-  const retentionDays = Number(config.SERVER_RETENTION_DAYS ?? 5);
-  if (!Number.isFinite(retentionDays) || retentionDays < 0) {
-    throw new Error(
-      'Invalid API configuration: SERVER_RETENTION_DAYS must be a non-negative number',
     );
   }
 
