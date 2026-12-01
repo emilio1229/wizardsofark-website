@@ -118,9 +118,9 @@ Create a project with:
 
 1. **PostgreSQL** plugin → provides `DATABASE_URL`
 2. **woa-api** — Dockerfile `docker/Dockerfile.api`, health `/health`, bind `PORT`
-3. **woa-web** — Dockerfile `docker/Dockerfile.web`, build args `VITE_API_URL` / `VITE_WS_URL` pointing at the public API URL
+3. **woa-web** — Dockerfile `docker/Dockerfile.web`, health `/health`, and `API_UPSTREAM=woa-api.railway.internal:8080` if the API listens on port 8080. Use `VITE_API_URL=/api/v1` and leave `VITE_WS_URL` empty for same-origin routing.
 
-Set `FRONTEND_URL` / `CORS_ORIGIN` on the API to the web domain.
+Set `FRONTEND_URL` / `CORS_ORIGIN` on the API to the web domain. Monitor `/health/api` on the web domain to check the proxy-to-API connection. Keep the Railway web deployment check on `/health` so the frontend can start while the API is redeploying.
 
 ## Routes (SPA)
 
