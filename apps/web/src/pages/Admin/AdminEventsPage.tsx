@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
-  Alert, Box, Button, MenuItem, Stack, Table, TableBody, TableCell, TableContainer,
+  Alert, Box, Button, Checkbox, FormControlLabel, IconButton, MenuItem, Stack, Table, TableBody, TableCell, TableContainer,
   TableHead, TableRow, TextField, Typography,
 } from '@mui/material';
+import DeleteOutline from '@mui/icons-material/DeleteOutline';
 import { AdapterDayjs } from '@mui/x-date-pickers/AdapterDayjs';
 import { DatePicker } from '@mui/x-date-pickers/DatePicker';
 import { DateTimePicker } from '@mui/x-date-pickers/DateTimePicker';
@@ -11,16 +12,17 @@ import dayjs, { type Dayjs } from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import { Link } from 'react-router-dom';
 import {
-  claimStatuses, huntRequest, huntStatuses, witnessLabels, type AdminClaim, type AdminHunt,
+  claimStatuses, huntRequest, huntStatuses, type AdminClaim, type AdminHunt,
 } from '../../api/hunts';
 import { useGetCurrentUserQuery } from '../../store/api/apiSlice';
 
 dayjs.extend(utc);
 
-type EventFields = Omit<AdminHunt, 'id' | 'configured' | 'updatedAt' | 'deletedAt' | 'startsAt' | 'endsAt'>;
+type EventFields = Omit<AdminHunt, 'slots' | 'legacy' | 'claimed' | 'codeCount' | 'id' | 'configured' | 'updatedAt' | 'deletedAt' | 'startsAt' | 'endsAt'>;
 const blankEvent: EventFields = {
   slug: '', title: '', chapter: '', description: '', riddle: '', rules: [], reward: '',
-  status: 'DRAFT', maximumWinners: 1,
+  status: 'DRAFT', maximumWinners: 1, maximumClaimsPerPlayer: 1,
+  verificationMode: 'ALL', closeOnCodes: true, closeOnWinners: true,
 };
 const label = (value: string) => value.toLowerCase().split('_').map((word) => word[0].toUpperCase() + word.slice(1)).join(' ');
 const showDate = (value: string | null) => value ? new Date(value).toLocaleString() : '—';
@@ -46,12 +48,41 @@ function EventEditor({ event, saved }: { event?: AdminHunt; saved: (event: Admin
   const [fields, setFields] = useState<EventFields>(event ?? blankEvent);
   const [startsAt, setStartsAt] = useState(() => event?.startsAt ? dayjs.utc(event.startsAt) : null);
   const [endsAt, setEndsAt] = useState(() => event?.endsAt ? dayjs.utc(event.endsAt) : null);
-  const [codes, setCodes] = useState(() => witnessLabels.map(() => ''));
+  const [codes, setCodes] = useState(() => Array.from({ length: event?.codeCount || 1 }, (_, index) => ({
+    key: index, saved: event?.slots[index], value: '',
+  })));
+  const individual = fields.verificationMode === 'INDIVIDUAL';
+  const locked = !!event?.claimed && !individual;
+  const normalized = codes.map(({ value }) => value.trim().toUpperCase());
+  const keepLegacy = event?.legacy && !individual && codes.length === event.codeCount && !normalized.some(Boolean);
+  const invalid = normalized.map((value) => value && (!/^[A-Z0-9-]{1,32}$/.test(value)
+    ? 'Use up to 32 letters, numbers or hyphens.'
+    : normalized.indexOf(value) !== normalized.lastIndexOf(value) ? 'Codes must be unique.' : ''));
+
+  const codeGroup = useRef<HTMLFieldSetElement>(null);
+  function resize(next: typeof codes, index: number) {
+    requestAnimationFrame(() => {
+      const group = codeGroup.current;
+      const target = group?.querySelectorAll<HTMLInputElement>('input')[Math.min(index, next.length - 1)];
+      if (target && !target.disabled) target.focus();
+      else group?.querySelector<HTMLButtonElement>('[data-add-code]')?.focus();
+    });
+    setCodes(next);
+    if (individual && fields.maximumWinners === codes.length) setFields({ ...fields, maximumWinners: next.length });
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
   async function submit(change: FormEvent) {
     change.preventDefault();
+    if (fields.status !== 'DRAFT' && !keepLegacy && codes.some(({ saved }, i) => !normalized[i] && !saved?.configured)) {
+      setError('Fill every verification code before publishing.');
+      return;
+    }
+    if (invalid.some(Boolean)) {
+      setError('Correct the highlighted verification codes.');
+      return;
+    }
     if ([startsAt, endsAt].some((date) => date && !date.isValid())) {
       setError('Enter a valid start and end date or clear the incomplete field.');
       return;
@@ -67,10 +98,11 @@ function EventEditor({ event, saved }: { event?: AdminHunt; saved: (event: Admin
           reward, startsAt: startsAt?.startOf('day').toISOString() ?? null,
           endsAt: endsAt?.startOf('day').toISOString() ?? null, status, maximumWinners,
           ...(event && { updatedAt: event.updatedAt }),
-          ...(codes.some((code) => code.trim()) ? { codes } : {}),
+          verificationMode: fields.verificationMode, maximumClaimsPerPlayer: fields.maximumClaimsPerPlayer,
+          closeOnCodes: fields.closeOnCodes, closeOnWinners: fields.closeOnWinners,
+          ...(!keepLegacy && { codes: codes.map(({ saved }, i) => normalized[i] || (saved ? { id: saved.id } : '')) }),
         }),
       });
-      setCodes(witnessLabels.map(() => ''));
       saved(result);
     } catch (reason) {
       setError(errorText(reason));
@@ -89,7 +121,7 @@ function EventEditor({ event, saved }: { event?: AdminHunt; saved: (event: Admin
       {([
         ['title', 'Title', 120, 'The Ember Trail'],
         ['chapter', 'Chapter', 160, 'Chapter I — The Keeper of Ash'],
-        ['description', 'Description', 5000, 'Follow four clues, collect the sacred codes, and return here to complete the hunt.'],
+        ['description', 'Description', 5000, 'Follow the clues, collect the sacred codes, and return here to complete the hunt.'],
         ['riddle', 'Public riddle', 5000, 'I wait where the last ember glows,\nand only the wind knows where it goes.'],
         ['reward', 'Reward description', 1000, 'One event trophy and 500 EOS.'],
       ] as const).map(([key, name, max, example]) => (
@@ -117,22 +149,52 @@ function EventEditor({ event, saved }: { event?: AdminHunt; saved: (event: Admin
             }} />
         ))}
       </Stack>
-      <TextField label="Maximum winners" type="number" required value={fields.maximumWinners || ''}
-        placeholder="1" InputLabelProps={{ shrink: true }} helperText="The first correct submission closes the event."
-        inputProps={{ min: 1, max: 1000, step: 1 }} onChange={(e) => setFields({ ...fields, maximumWinners: Number(e.target.value) })} />
-      <Stack component="fieldset" spacing={2} sx={{ m: 0, minWidth: 0, border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 2 }}>
-        <Typography component="legend">Verification codes</Typography>
+      <TextField select label="Verification Mode" value={fields.verificationMode} disabled={!!event?.claimed}
+        onChange={(e) => setFields({ ...fields, verificationMode: e.target.value as EventFields['verificationMode'],
+          maximumWinners: e.target.value === 'INDIVIDUAL' ? codes.length : 1, maximumClaimsPerPlayer: 1 })}>
+        <MenuItem value="ALL">All Codes Required</MenuItem>
+        <MenuItem value="INDIVIDUAL">Individual Codes</MenuItem>
+      </TextField>
+      <Stack component="fieldset" ref={codeGroup} spacing={2} sx={{ m: 0, minWidth: 0, border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 2 }}>
+        <Typography component="legend" aria-live="polite">Verification codes ({codes.length})</Typography>
+        {event && <Typography variant="body2">
+          {event.legacy && event.configured ? event.codeCount : event.slots.filter((slot) => slot.configured).length} saved codes · {event.claimed} successful claims
+        </Typography>}
         <Typography variant="body2" color="text.secondary">
-          {event?.configured ? 'Codes are configured. Fill all four fields to replace them.' : 'Enter four real codes before opening the hunt. The examples are for illustration only.'}
+          {locked ? 'The winning set is locked to preserve existing claims.' : event?.legacy ? 'Leave all fields blank to keep the original set. To replace it, enter a complete new set.'
+            : individual ? 'Each code can be claimed once. Leave saved codes blank to keep them.'
+              : 'Players must enter every code in order. Leave saved codes blank to keep them.'}
         </Typography>
-        {witnessLabels.map((name, index) => (
-          <TextField key={name} label={name} type="password" autoComplete="new-password" value={codes[index]}
-            placeholder={'SAMPLE-EMBER-0' + (index + 1)} InputLabelProps={{ shrink: true }}
-            inputProps={{ maxLength: 64, spellCheck: false }}
-            required={codes.some((code) => Boolean(code.trim()))}
-            onChange={(e) => setCodes((current) => current.map((code, i) => i === index ? e.target.value.toUpperCase() : code))} />
+        {codes.map(({ key, saved, value }, index) => (
+          <Stack key={key} direction="row" spacing={1} alignItems="center">
+            <TextField fullWidth label={'Verification code ' + (index + 1)} type="password" autoComplete="new-password" value={value}
+              disabled={locked || saved?.claimed} error={!!invalid[index]}
+              helperText={invalid[index] || (locked || saved?.claimed ? 'Claimed' : saved?.configured ? 'Saved · Unclaimed' : 'Letters, numbers or hyphens')}
+              inputProps={{ maxLength: 64, spellCheck: false }}
+              required={fields.status !== 'DRAFT' && !keepLegacy && !saved?.configured}
+              onBlur={() => setCodes((items) => items.map((item, i) => i === index ? { ...item, value: item.value.trim() } : item))}
+              onChange={(e) => setCodes(codes.map((item, i) => i === index ? { ...item, value: e.target.value } : item))} />
+            {codes.length > 1 && <IconButton aria-label={'Remove code ' + (index + 1)} disabled={locked || saved?.claimed}
+              onClick={() => resize(codes.filter((_, i) => i !== index), index)}><DeleteOutline /></IconButton>}
+          </Stack>
         ))}
+        <Button data-add-code variant="outlined" disabled={locked || codes.length >= 1000}
+          onClick={() => resize([...codes, { key: codes[codes.length - 1].key + 1, value: '', saved: undefined }], codes.length)}>+ Add Code</Button>
       </Stack>
+      <TextField label="Maximum winners" type="number" required value={fields.maximumWinners || ''}
+        disabled={!!keepLegacy} helperText={keepLegacy ? 'Original hunts close on the first correct submission.' : 'Each successful submission reserves one reward.'}
+        inputProps={{ min: Math.max(1, event?.claimed ?? 0), max: individual ? codes.length : 1000, step: 1 }}
+        onChange={(e) => setFields({ ...fields, maximumWinners: Number(e.target.value) })} />
+      <TextField label="Maximum successful claims per player" type="number" required disabled={!individual}
+        value={fields.maximumClaimsPerPlayer || ''} helperText="Guest limits apply per browser."
+        inputProps={{ min: 1, max: fields.maximumWinners, step: 1 }}
+        onChange={(e) => setFields({ ...fields, maximumClaimsPerPlayer: Number(e.target.value) })} />
+      <FormControlLabel label="Automatically close when the winner limit is reached"
+        control={<Checkbox checked={fields.closeOnWinners} disabled={!!keepLegacy}
+          onChange={(_, closeOnWinners) => setFields({ ...fields, closeOnWinners })} />} />
+      {individual && <FormControlLabel label="Automatically close when all codes are claimed"
+        control={<Checkbox checked={fields.closeOnCodes}
+          onChange={(_, closeOnCodes) => setFields({ ...fields, closeOnCodes })} />} />}
       {error && <Alert severity="error">{error}</Alert>}
       <Button type="submit" disabled={busy} variant="contained" sx={{ alignSelf: 'start' }}>Save event</Button>
     </Stack>
@@ -194,7 +256,7 @@ function ClaimEditor({ claim, saved, close }: { claim: AdminClaim; saved: (claim
         {claimStatuses.filter((status) => status !== 'REWARDED' || claim.status === 'APPROVED' || rewarded).map((status) =>
           <MenuItem key={status} value={status}>{label(status)}</MenuItem>)}
       </TextField>
-      <Typography variant="body2" color="text.secondary">Review all four discovery screenshots before approving. Use the original complete Discord ticket timestamp to determine reward order.</Typography>
+      <Typography variant="body2" color="text.secondary">Review the discovery screenshots before approving. Use the original complete Discord ticket timestamp to determine reward order.</Typography>
       <TextField label="Private admin notes" multiline value={fields.adminNotes ?? ''} inputProps={{ maxLength: 5000 }}
         onChange={(e) => setFields({ ...fields, adminNotes: e.target.value })} />
       {error && <Alert severity="error">{error}</Alert>}
@@ -272,7 +334,9 @@ function Claims({ event }: { event: AdminHunt }) {
           </TableRow></TableHead>
           <TableBody>
             {visible.map((claim) => <TableRow key={claim.id}>
-              <TableCell component="th" scope="row">{claim.code}</TableCell>
+              <TableCell component="th" scope="row"><span>{claim.code}</span>
+                <Typography variant="body2">{claim.slotId ? 'Verification code ' + (event.slots.findIndex((slot) => slot.id === claim.slotId) + 1) : 'All codes'}</Typography>
+              </TableCell>
               <TableCell>{claim.discordUsername ? '@' + claim.discordUsername : claim.awaitingDiscordUsername ? 'Pending' : '—'}</TableCell>
               <TableCell>{showDate(claim.verifiedAt)}</TableCell>
               <TableCell>{showDate(claim.ticketSubmittedAt)}</TableCell>
@@ -357,7 +421,7 @@ function EventManagement() {
             {deleting ? 'Deleting…' : 'Delete event'}
           </Button>
         )}
-        {event && <Claims key={event.id} event={event} />}
+        {event && <Claims key={event.id + event.updatedAt} event={event} />}
       </>}
     </Stack>
   );

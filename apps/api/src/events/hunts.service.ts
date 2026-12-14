@@ -21,26 +21,54 @@ export function availability(event: Pick<HuntEvent, 'status' | 'startsAt' | 'end
   return 'ACTIVE';
 }
 
-export function publicHunt(event: HuntEvent) {
+const counts = { _count: { select: { slots: true, claims: true } } } as const;
+const include = {
+  slots: { orderBy: { position: 'asc' } },
+  claims: { select: { slotId: true, accountId: true, awaitingDiscordUsername: true } },
+} as const;
+type Loaded = Prisma.HuntEventGetPayload<{ include: typeof include }>;
+
+function capacity(event: HuntEvent) {
+  // Historical hashes covered one ordered set and closed on the first claim.
+  return event.verificationHash ? 1 : event.maximumWinners;
+}
+
+function shouldClose(event: HuntEvent, count: number, codeCount: number) {
+  return (count >= capacity(event) && (event.closeOnWinners || !!event.verificationHash)) ||
+    (event.verificationMode === 'INDIVIDUAL' && event.closeOnCodes && count >= codeCount);
+}
+
+export function publicHunt(event: HuntEvent, codeCount = 0) {
   return {
     slug: event.slug, title: event.title, chapter: event.chapter, description: event.description,
     riddle: event.riddle, rules: event.rules, reward: event.reward, startsAt: event.startsAt,
+    verificationMode: event.verificationMode, codeCount: event.verificationHash ? 4 : codeCount,
+    legacy: Boolean(event.verificationHash), maximumClaimsPerPlayer: event.maximumClaimsPerPlayer,
     endsAt: event.endsAt, status: availability(event), maximumWinners: event.maximumWinners,
   };
 }
 
-const firstClaim = { select: { id: true }, take: 1 } as const;
-
-function publishedState(event: HuntEvent & { claims: { id: string }[] }) {
-  const details = publicHunt(event);
-  const completed = event.claims.length > 0;
-  return { ...details, completed, status: completed && details.status !== 'ARCHIVED' ? 'CLOSED' as const : details.status };
+function publishedState(event: HuntEvent & { _count: { slots: number; claims: number } }) {
+  const details = publicHunt(event, event._count.slots);
+  const completed = shouldClose(event, event._count.claims, event._count.slots);
+  return {
+    ...details, totalRewards: capacity(event), claimed: event._count.claims, completed,
+    status: completed && details.status !== 'ARCHIVED' ? 'CLOSED' as const : details.status,
+  };
 }
 
-function adminHunt(event: HuntEvent) {
+function adminHunt(event: Loaded) {
+  const claimed = new Set(event.claims.map((claim) => claim.slotId));
   return {
-    ...publicHunt(event), status: event.status, id: event.id,
-    configured: Boolean(event.verificationHash), updatedAt: event.updatedAt, deletedAt: event.deletedAt,
+    ...publicHunt(event, event.slots.length), id: event.id,
+    status: event.verificationHash && claimed.size && event.status !== 'ARCHIVED' ? 'CLOSED' as const : event.status,
+    closeOnCodes: event.closeOnCodes, closeOnWinners: event.closeOnWinners,
+    claimed: event.claims.length,
+    slots: event.slots.map(({ id, hash }) => ({
+      id, configured: !!hash, claimed: claimed.has(id) || (event.verificationMode === 'ALL' && claimed.size > 0),
+    })),
+    configured: !!event.verificationHash || (event.slots.length > 0 && event.slots.every((slot) => slot.hash)),
+    updatedAt: event.updatedAt, deletedAt: event.deletedAt,
   };
 }
 
@@ -64,13 +92,13 @@ export class HuntsService {
 
   async list() {
     const events = await this.db.huntEvent.findMany({
-      where: { deletedAt: null, status: { not: 'DRAFT' } }, orderBy: { createdAt: 'desc' }, include: { claims: firstClaim },
+      where: { deletedAt: null, status: { not: 'DRAFT' } }, orderBy: { createdAt: 'desc' }, include: counts,
     });
     return events.map(publishedState);
   }
 
   async publicEvent(slug: string) {
-    const event = await this.db.huntEvent.findUnique({ where: { slug }, include: { claims: firstClaim } });
+    const event = await this.db.huntEvent.findUnique({ where: { slug }, include: counts });
     if (!event || event.deletedAt || event.status === 'DRAFT') throw new NotFoundException('Event unavailable');
     return publishedState(event);
   }
@@ -81,7 +109,7 @@ export class HuntsService {
       ? await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "HuntEvent" WHERE id = ${key.id}::uuid FOR UPDATE`
       : await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "HuntEvent" WHERE slug = ${key.slug} FOR UPDATE`;
     if (!rows.length) throw new NotFoundException('Event unavailable');
-    return tx.huntEvent.findUniqueOrThrow({ where: { id: rows[0].id } });
+    return tx.huntEvent.findUniqueOrThrow({ where: { id: rows[0].id }, include });
   }
 
   async verify(slug: string, accountId: string, accountUsername: string | null, ip: string, body: unknown) {
@@ -92,10 +120,13 @@ export class HuntsService {
           const event = await this.lock(tx, { slug });
           if (event.deletedAt) throw new NotFoundException('Event unavailable');
           const now = new Date();
-          const priorClaim = await tx.huntClaim.findFirst({ where: { eventId: event.id }, select: { id: true } });
-          if (priorClaim) throw new ConflictException('This event has already been completed');
+          if (event.claims.length >= capacity(event)) throw new ConflictException('All rewards have been claimed.');
           if (availability(event, now) !== 'ACTIVE') throw new ConflictException('Event is not accepting submissions');
-          if (!event.verificationHash) throw new ServiceUnavailableException('Event verification is unavailable');
+          const mine = event.claims.filter((claim) => claim.accountId === accountId);
+          if (mine.length >= event.maximumClaimsPerPlayer) throw new ConflictException('You have reached your claim limit.');
+          if (mine.some((claim) => claim.awaitingDiscordUsername)) {
+            throw new ConflictException('Finish your previous claim before submitting again.');
+          }
 
           const ipHash = digest(JSON.stringify(['hunt-ip', ip]));
           const cutoff = new Date(now.getTime() - windowMs);
@@ -112,17 +143,30 @@ export class HuntsService {
             return { kind: 'limited' as const, seconds: Math.ceil((expires - now.getTime()) / 1000) };
           }
 
-          const actual = Buffer.from(verificationHash(event.id, codes), 'hex');
-          const expected = Buffer.from(event.verificationHash, 'hex');
-          if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+          const matches = (hash: string | null, actual: Buffer) => {
+            if (!hash) return false;
+            const expected = Buffer.from(hash, 'hex');
+            return actual.length === expected.length && timingSafeEqual(actual, expected);
+          };
+          const individual = event.verificationMode === 'INDIVIDUAL';
+          const submitted = (values: string[]) => Buffer.from(verificationHash(event.id, values), 'hex');
+          const answer = individual && codes.length === 1 ? submitted(codes) : null;
+          const slot = answer ? event.slots.find((item) => matches(item.hash, answer)) : undefined;
+          const correct = event.verificationHash ? matches(event.verificationHash, submitted(codes))
+            : individual ? !!slot : codes.length === event.slots.length &&
+              event.slots.map((item, i) => matches(item.hash, submitted([codes[i]]))).every(Boolean);
+          const claimed = slot && event.claims.some((claim) => claim.slotId === slot.id);
+          if (!correct || claimed) {
             await tx.huntFailure.create({ data: { eventId: event.id, accountId, ipHash, createdAt: now } });
-            return { kind: 'incorrect' as const };
+            return claimed ? { kind: 'claimed' as const } : { kind: 'incorrect' as const };
           }
 
           await tx.huntClaim.create({
-            data: { eventId: event.id, accountId, accountUsername, code: claimCode(), verifiedAt: now, awaitingDiscordUsername: true },
+            data: { eventId: event.id, accountId, accountUsername, slotId: slot?.id, code: claimCode(), verifiedAt: now, awaitingDiscordUsername: true },
           });
-          await tx.huntEvent.update({ where: { id: event.id }, data: { status: 'CLOSED' } });
+          if (shouldClose(event, event.claims.length + 1, event.slots.length)) {
+            await tx.huntEvent.update({ where: { id: event.id }, data: { status: 'CLOSED' } });
+          }
           return { kind: 'success' as const };
         });
       } catch (error) {
@@ -144,8 +188,8 @@ export class HuntsService {
     return this.db.$transaction(async (tx) => {
       const event = await this.lock(tx, { slug });
       if (event.deletedAt) throw new NotFoundException('Event unavailable');
-      const claim = await tx.huntClaim.findUnique({
-        where: { eventId_accountId: { eventId: event.id, accountId } },
+      const claim = await tx.huntClaim.findFirst({
+        where: { eventId: event.id, accountId, awaitingDiscordUsername: true },
         select: { id: true, awaitingDiscordUsername: true, code: true, verifiedAt: true },
       });
       if (!claim?.awaitingDiscordUsername) throw new NotFoundException('Claim unavailable');
@@ -158,11 +202,8 @@ export class HuntsService {
   }
 
   async adminEvents() {
-    const events = await this.db.huntEvent.findMany({ orderBy: { createdAt: 'desc' }, include: { claims: firstClaim } });
-    return events.map((event) => ({
-      ...adminHunt(event),
-      status: event.claims.length && event.status !== 'ARCHIVED' ? 'CLOSED' as const : event.status,
-    }));
+    const events = await this.db.huntEvent.findMany({ orderBy: { createdAt: 'desc' }, include });
+    return events.map(adminHunt);
   }
 
   async saveEvent(actorId: string, body: unknown, id?: string) {
@@ -180,24 +221,70 @@ export class HuntsService {
           throw new ConflictException('Event changed. Reload it before saving.');
         }
         if (previous && previous.slug !== fields.slug) throw new BadRequestException('An existing event slug is permanent');
-        const initial = previous ?? await tx.huntEvent.create({ data: { ...fields, status: 'DRAFT' } });
-        const hash = codes ? verificationHash(initial.id, codes) : initial.verificationHash;
-        if (['ACTIVE', 'SCHEDULED'].includes(fields.status) && !hash) {
-          throw new BadRequestException('Configure verification codes first');
+        const verificationMode = fields.verificationMode ?? previous?.verificationMode ?? 'ALL';
+        const individual = verificationMode === 'INDIVIDUAL';
+        const count = codes?.length ?? previous?.slots.length ?? 0;
+        const maximumWinners = fields.maximumWinners ?? previous?.maximumWinners ?? (individual ? count : 1);
+        const maximumClaimsPerPlayer = fields.maximumClaimsPerPlayer ?? previous?.maximumClaimsPerPlayer ?? 1;
+        if (maximumWinners < 1 || maximumClaimsPerPlayer > maximumWinners ||
+            (individual ? maximumWinners > count : maximumClaimsPerPlayer !== 1)) {
+          throw new BadRequestException('Check the winner, player and code limits.');
         }
-        const existingClaim = previous && await tx.huntClaim.findFirst({
-          where: { eventId: initial.id }, select: { id: true },
+        const initial = previous ?? await tx.huntEvent.create({
+          data: { ...fields, maximumWinners, status: 'DRAFT' }, include,
         });
-        if (existingClaim && !['CLOSED', 'ARCHIVED'].includes(fields.status)) {
-          throw new ConflictException('Completed events must stay closed or archived');
+        const { claims, slots } = initial;
+        const legacy = !!initial.verificationHash && !codes;
+        if (legacy && individual) throw new BadRequestException('Replace legacy codes together to change mode.');
+        if (claims.length) {
+          if (verificationMode !== initial.verificationMode || fields.status === 'DRAFT' ||
+              availability({ ...initial, ...fields }) === 'SCHEDULED' ||
+              (shouldClose(initial, claims.length, slots.length) && !['CLOSED', 'ARCHIVED'].includes(fields.status))) {
+            throw new ConflictException('Preserve the verification mode and completed event status.');
+          }
+          const totals = new Map<string, number>();
+          for (const { accountId } of claims) totals.set(accountId, (totals.get(accountId) ?? 0) + 1);
+          if ((!legacy && maximumWinners < claims.length) || Math.max(...totals.values()) > maximumClaimsPerPlayer ||
+              (legacy && maximumWinners < await tx.huntClaim.count({ where: { eventId: initial.id, status: 'REWARDED' } }))) {
+            throw new ConflictException('Limits cannot exclude existing winners.');
+          }
         }
-        if (previous && fields.maximumWinners < await tx.huntClaim.count({ where: { eventId: initial.id, status: 'REWARDED' } })) {
-          throw new ConflictException('Winner limit is below the number of rewards already issued');
+        if (codes) {
+          const retained = new Set<string>();
+          const hashes = new Set<string>();
+          const additions: Prisma.HuntCodeCreateManyInput[] = [];
+          const positions: { id: string; position: number }[] = [];
+          for (const [position, value] of codes.entries()) {
+            const saved = typeof value === 'string' ? undefined : slots.find((slot) => slot.id === value.id);
+            if (typeof value !== 'string' && (!saved || retained.has(value.id))) {
+              throw new BadRequestException('Invalid saved code.');
+            }
+            const hash = typeof value === 'string' ? (value ? verificationHash(initial.id, [value]) : null) : saved!.hash;
+            if (hash && hashes.has(hash)) throw new BadRequestException('Verification codes must be unique.');
+            if (hash) hashes.add(hash);
+            if (saved) {
+              retained.add(saved.id);
+              if (saved.position !== position) positions.push({ id: saved.id, position });
+            } else additions.push({ eventId: initial.id, position, hash });
+          }
+          if (claims.length && (individual ? claims.some(({ slotId }) => !slotId || !retained.has(slotId))
+            : initial.verificationHash || positions.length || additions.length || retained.size !== slots.length)) {
+            throw new ConflictException('Claimed codes cannot be changed.');
+          }
+          await tx.huntCode.deleteMany({ where: { eventId: initial.id, id: { notIn: [...retained] } } });
+          for (const { id, position } of positions) await tx.huntCode.update({ where: { id }, data: { position } });
+          if (additions.length) await tx.huntCode.createMany({ data: additions });
         }
-        const event = await tx.huntEvent.update({
-          where: { id: initial.id },
-          data: { ...fields, verificationHash: hash },
+        const next = await tx.huntEvent.update({
+          where: { id: initial.id }, include,
+          data: { ...fields, maximumWinners, maximumClaimsPerPlayer, verificationMode,
+            verificationHash: legacy ? initial.verificationHash : null },
         });
+        if (fields.status !== 'DRAFT' && !adminHunt(next).configured && (codes || ['ACTIVE', 'SCHEDULED'].includes(fields.status))) {
+          throw new BadRequestException('Fill every verification code before publishing.');
+        }
+        const event = claims.length && shouldClose(next, claims.length, next.slots.length) && ['ACTIVE', 'SCHEDULED'].includes(next.status)
+          ? await tx.huntEvent.update({ where: { id: initial.id }, data: { status: 'CLOSED' }, include }) : next;
         await tx.huntAudit.create({
           data: {
             eventId: event.id, actorId, action: previous ? 'EVENT_UPDATED' : 'EVENT_CREATED',
@@ -222,7 +309,7 @@ export class HuntsService {
       if (event.deletedAt) return adminHunt(event);
       const deletedAt = new Date();
       const deleted = await tx.huntEvent.update({
-        where: { id: event.id }, data: { deletedAt, status: 'ARCHIVED' },
+        where: { id: event.id }, include, data: { deletedAt, status: 'ARCHIVED' },
       });
       await tx.huntAudit.create({
         data: { eventId: event.id, actorId, action: 'EVENT_DELETED', changes: { deletedAt: deletedAt.toISOString(), previousStatus: event.status } },

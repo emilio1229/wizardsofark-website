@@ -222,6 +222,11 @@ model HuntEvent {
   riddle           String
   rules            String[]
   verificationHash String?
+  verificationMode String @default("ALL")
+  maximumClaimsPerPlayer Int @default(1)
+  closeOnWinners Boolean @default(true)
+  closeOnCodes Boolean @default(true)
+  slots HuntCode[]
   deletedAt        DateTime?
   reward           String
   startsAt         DateTime?
@@ -236,7 +241,20 @@ model HuntEvent {
   audit            HuntAudit[]
 }
 
+model HuntCode {
+  id String @id @default(uuid()) @db.Uuid
+  eventId String @db.Uuid
+  position Int
+  hash String?
+  event HuntEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  claim HuntClaim?
+
+  @@unique([eventId, hash])
+}
+
 model HuntClaim {
+  slotId String? @unique @db.Uuid
+  slot HuntCode? @relation(fields: [slotId], references: [id], onDelete: Restrict)
   id                String          @id @default(uuid()) @db.Uuid
   eventId           String          @db.Uuid
   code              String          @unique
@@ -259,7 +277,7 @@ model HuntClaim {
   event             HuntEvent       @relation(fields: [eventId], references: [id], onDelete: Restrict)
   audit             HuntAudit[]
 
-  @@unique([eventId, accountId])
+  @@index([eventId, accountId])
   @@index([eventId, status, ticketSubmittedAt])
   @@index([eventId, verifiedAt])
 }

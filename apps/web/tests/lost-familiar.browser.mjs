@@ -30,7 +30,8 @@ const baseEvent = {
   slug: 'lost-familiar', title: 'The Lost Familiar', chapter: 'Chapter I — The Forgotten Witnesses',
   description: 'Discover all four sacred codes.', riddle: 'I rest within a kingdom without a king.',
   rules: ['Capture evidence of all discoveries.'], reward: '', startsAt: null, endsAt: null,
-  status: 'ACTIVE', maximumWinners: 1, completed: false,
+  status: 'ACTIVE', maximumWinners: 1, completed: false, legacy: true, codeCount: 4,
+  verificationMode: 'ALL', maximumClaimsPerPlayer: 1, claimed: 0, totalRewards: 1, slots: [], closeOnWinners: true, closeOnCodes: true,
 };
 const labels = ['First Witness', 'Second Witness', 'Third Witness', 'The Lost Familiar'];
 const claim = { code: 'WOA-LF-ABCDEF23', verifiedAt: date, ticketUrl };
@@ -123,6 +124,10 @@ try {
       savedSchedule = true;
       return ok(adminEvent());
     }
+    if (api === path + '/verify' && event.verificationMode === 'INDIVIDUAL') {
+      assert.deepEqual(route.request().postDataJSON(), { codes: ['EGG-A'] });
+      return route.fulfill({ status: 409, json: { message: 'This code has already been claimed.' } });
+    }
     if (api === path + '/verify') {
       assert.deepEqual(route.request().postDataJSON(), { codes: ['SAMPLE-A', 'SAMPLE-B', 'SAMPLE-C', 'SAMPLE-D'] });
       attempts += 1;
@@ -187,6 +192,14 @@ try {
   await page.reload();
   await page.getByText('The familiar has returned to the shadows.').waitFor();
   assert.equal(await submit.count(), 0);
+  event = { ...baseEvent, verificationMode: 'INDIVIDUAL', legacy: false, codeCount: 3, claimed: 1, totalRewards: 3 };
+  await page.reload();
+  await page.getByText('3 total rewards · 1 claimed · 2 remaining').waitFor();
+  assert.equal(await page.getByRole('textbox').count(), 1);
+  await page.getByRole('progressbar', { name: 'Rewards claimed' }).waitFor();
+  await page.getByRole('textbox', { name: 'Verification code' }).fill('egg-a');
+  await page.getByRole('button', { name: 'Submit Answer' }).click();
+  await page.getByText('This code has already been claimed.').waitFor();
   event = { ...baseEvent, status: 'SCHEDULED', startsAt: date, endsAt: '2026-11-29T21:14:54.000Z' };
   await page.reload();
   await page.getByRole('alert').filter({ hasText: 'The hunt opens' }).waitFor();
@@ -207,8 +220,8 @@ try {
   await page.getByRole('heading', { name: 'Event management' }).waitFor();
   await page.getByRole('heading', { name: 'Edit event' }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  const witness = page.getByLabel('First Witness', { exact: true });
-  assert.equal(await witness.getAttribute('placeholder'), 'SAMPLE-EMBER-01');
+  const witness = page.getByLabel('Verification code 1', { exact: true });
+  await page.getByText(/Leave all fields blank/).waitFor();
   assert.equal(await witness.inputValue(), '');
   await page.getByRole('group', { name: 'Start date (UTC)' }).click();
   const dateTimeDialog = page.getByRole('dialog');
@@ -230,6 +243,20 @@ try {
   await page.getByRole('heading', { name: 'Create event' }).waitFor();
   assert.equal(await page.getByPlaceholder('ember-trail', { exact: true }).inputValue(), '');
   assert.equal(await page.getByPlaceholder('The Ember Trail', { exact: true }).inputValue(), '');
+  await page.getByRole('combobox', { name: 'Verification Mode' }).click();
+  await page.getByRole('option', { name: 'Individual Codes' }).click();
+  const add = page.getByRole('button', { name: '+ Add Code' });
+  assert.equal(await page.locator('input[type=password]').count(), 1);
+  await add.press('Enter');
+  await page.waitForFunction(() => document.activeElement === document.querySelectorAll('input[type=password]')[1]);
+  await add.click();
+  assert.equal(await page.getByLabel('Maximum winners').inputValue(), '3');
+  await page.getByRole('button', { name: 'Remove code 2' }).press('Enter');
+  assert.equal(await page.locator('input[type=password]').count(), 2);
+  assert.equal(await page.getByLabel('Maximum winners').inputValue(), '2');
+  await page.getByLabel('Verification code 1').fill(' Egg ');
+  await page.getByLabel('Verification code 2').fill('egg');
+  assert.equal(await page.getByText('Codes must be unique.').count(), 2);
   await page.goto(origin + '/admin');
   await page.getByRole('button', { name: 'Create user' }).click();
   const create = page.getByRole('dialog', { name: 'Create user' });

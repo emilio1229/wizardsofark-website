@@ -20,13 +20,24 @@ export type Hunt = {
   status: typeof huntStatuses[number];
   maximumWinners: number;
   completed: boolean;
+  verificationMode: 'ALL' | 'INDIVIDUAL';
+  maximumClaimsPerPlayer: number;
+  codeCount: number;
+  legacy: boolean;
+  totalRewards: number;
+  claimed: number;
 };
 
-export type AdminHunt = Omit<Hunt, 'completed'> & { id: string; configured: boolean; updatedAt: string; deletedAt: string | null };
+export type AdminHunt = Omit<Hunt, 'completed' | 'totalRewards'> & {
+  slots: { id: string; configured: boolean; claimed: boolean }[];
+  closeOnCodes: boolean;
+  closeOnWinners: boolean;
+  id: string; configured: boolean; updatedAt: string; deletedAt: string | null };
 export type Claim = { code: string; verifiedAt: string; ticketUrl: string };
 export type AdminClaim = Omit<Claim, 'ticketUrl'> & {
   id: string;
   eventId: string;
+  slotId: string | null;
   accountId: string;
   accountUsername: string | null;
   discordUsername: string | null;
