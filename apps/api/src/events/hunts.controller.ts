@@ -32,7 +32,7 @@ export class HuntsController {
     const browser = readHuntBrowser(req);
     if (event.status === 'ACTIVE' && !browser) issueHuntBrowser(res);
     return {
-      needsDiscordUsername: Boolean(event.completed && browser && await this.hunts.needsDiscordUsername(slug, browser)),
+      needsDiscordUsername: Boolean(browser && await this.hunts.needsDiscordUsername(slug, browser)),
     };
   }
 
@@ -47,6 +47,7 @@ export class HuntsController {
       res.setHeader('Retry-After', result.seconds);
       throw new HttpException('Try again later', 429);
     }
+    if (result.kind === 'claimed') throw new HttpException('This code has already been claimed.', 409);
     if (result.kind === 'incorrect') throw new HttpException('The seal remains unbroken.', 422);
     return { needsDiscordUsername: true };
   }

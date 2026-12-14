@@ -4,7 +4,7 @@ import { z } from 'zod';
 
 const code = z.string().max(64).transform((value) => value.trim().toUpperCase())
   .pipe(z.string().regex(/^[A-Z0-9-]{1,32}$/));
-export const sacredCodes = z.tuple([code, code, code, code]);
+export const sacredCodes = z.array(code).min(1).max(1000);
 export const verificationInput = z.object({ codes: sacredCodes }).strict();
 export const discordClaimInput = z.object({
   discordUsername: z.string().max(64)
@@ -30,8 +30,12 @@ export const eventInput = z.object({
   startsAt: eventDate.nullable(),
   endsAt: eventDate.nullable(),
   status: z.nativeEnum(HuntStatus),
-  maximumWinners: z.number().int().min(1).max(1000),
-  codes: sacredCodes.optional(),
+  maximumWinners: z.number().int().min(1).max(1000).optional(),
+  verificationMode: z.enum(['ALL', 'INDIVIDUAL']).optional(),
+  maximumClaimsPerPlayer: z.number().int().min(1).max(1000).optional(),
+  closeOnWinners: z.boolean().optional(),
+  closeOnCodes: z.boolean().optional(),
+  codes: z.array(z.union([code, z.object({ id: uuid }).strict(), z.literal('')])).min(1).max(1000).optional(),
   updatedAt: date.optional(),
 }).strict();
 

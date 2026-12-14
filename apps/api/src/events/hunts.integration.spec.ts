@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { AuthService } from '../auth/auth.service';
 import { UsersService } from '../users/users.service';
 import { PrismaService } from '../database/prisma.service';
@@ -42,6 +42,116 @@ integration('Hunts with PostgreSQL transactions', () => {
     events.push(event.id);
     return event;
   }
+
+  const eggHunt = () => ({
+    slug: 'egg-' + randomUUID(), title: 'The Great Dragontopia Egg Hunt', chapter: 'Dragontopia',
+    description: 'Egg hunt', riddle: 'Find the eggs', rules: ['One per player'],
+    reward: '1x Pyruax Egg', startsAt: null, endsAt: null, status: 'ACTIVE',
+    verificationMode: 'INDIVIDUAL', codes: ['EGG-A', 'EGG-B', 'EGG-C'],
+  });
+
+  it('preserves Dragontopia winners through edits and closes on the third claim', async () => {
+    const input = eggHunt();
+    const event = await hunts.saveEvent(actor, input);
+    events.push(event.id);
+    const submit = (player: string, answer: string) => hunts.verify(event.slug, player, null, 'local', { codes: [answer] });
+    expect(event.maximumWinners).toBe(3);
+    expect(await submit('A', ' egg-a ')).toEqual({ kind: 'success' });
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ status: 'ACTIVE', claimed: 1, totalRewards: 3 });
+    await expect(submit('A', 'EGG-B')).rejects.toThrow('claim limit');
+    expect(await submit('B', 'EGG-A')).toEqual({ kind: 'claimed' });
+    const edit = (codes: unknown[]) => hunts.saveEvent(actor, { ...input, codes, updatedAt: event.updatedAt.toISOString() }, event.id);
+    await expect(edit(input.codes)).rejects.toThrow('Claimed codes');
+    const first = { id: event.slots[0].id };
+    await expect(edit([first, 'egg-a', 'EGG-C'])).rejects.toThrow('unique');
+    await edit([first, 'EGG-B', 'EGG-D']);
+    expect(await submit('B', 'EGG-B')).toEqual({ kind: 'success' });
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ status: 'ACTIVE', claimed: 2 });
+    expect(await submit('C', 'EGG-C')).toEqual({ kind: 'incorrect' });
+    expect(await submit('C', 'EGG-D')).toEqual({ kind: 'success' });
+    const result = await hunts.publicEvent(event.slug);
+    expect(result).toMatchObject({ status: 'CLOSED', claimed: 3, completed: true });
+    expect(JSON.stringify(result)).not.toMatch(/EGG-[ABCD]"|slots|hash|accountId/);
+    expect((await hunts.listClaims(event.id)).map((item) => item.accountId).sort()).toEqual(['A', 'B', 'C']);
+  });
+
+  it('serializes competing claims on the same code and by the same player', async () => {
+    const event = await hunts.saveEvent(actor, eggHunt());
+    events.push(event.id);
+    const submit = (player: string, answer: string) => hunts.verify(event.slug, player, null, 'local', { codes: [answer] });
+    const results = await Promise.all([submit('A', 'EGG-A'), submit('B', 'EGG-A')]);
+    expect(results.map((item) => item.kind).sort()).toEqual(['claimed', 'success']);
+    const race = await Promise.allSettled([submit('C', 'EGG-B'), submit('C', 'EGG-C')]);
+    expect(race.filter((item) => item.status === 'fulfilled')).toHaveLength(1);
+    expect(await hunts.listClaims(event.id)).toHaveLength(2);
+  });
+
+  it('allows repeat winners up to the configured cap and recovers pending Discord submissions', async () => {
+    const event = await hunts.saveEvent(actor, { ...eggHunt(), maximumClaimsPerPlayer: 2 });
+    events.push(event.id);
+    const submit = (answer: string) => hunts.verify(event.slug, 'A', null, 'local', { codes: [answer] });
+    await submit('EGG-A');
+    expect(await hunts.needsDiscordUsername(event.slug, 'A')).toBe(true);
+    await expect(submit('EGG-B')).rejects.toThrow('previous claim');
+    const discord = { discordUsername: 'visitor' };
+    const first = await hunts.submitDiscordUsername(event.slug, 'A', discord);
+    await submit('EGG-B');
+    const second = await hunts.submitDiscordUsername(event.slug, 'A', discord);
+    expect(second.code).not.toBe(first.code);
+    await expect(submit('EGG-C')).rejects.toThrow('claim limit');
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ claimed: 2, status: 'ACTIVE' });
+  });
+
+  it('honors independent closure options and never exceeds the reward cap', async () => {
+    const event = await hunts.saveEvent(actor, { ...eggHunt(), maximumWinners: 1, closeOnWinners: false });
+    events.push(event.id);
+    await hunts.verify(event.slug, 'A', null, 'local', { codes: ['EGG-A'] });
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ claimed: 1, completed: false, status: 'ACTIVE' });
+    await expect(hunts.verify(event.slug, 'B', null, 'local', { codes: ['EGG-B'] })).rejects.toThrow('All rewards');
+    const single = await hunts.saveEvent(actor, { ...eggHunt(), codes: ['ONLY'], closeOnWinners: false });
+    events.push(single.id);
+    await hunts.verify(single.slug, 'A', null, 'local', { codes: ['ONLY'] });
+    expect(await hunts.publicEvent(single.slug)).toMatchObject({ claimed: 1, completed: true, status: 'CLOSED' });
+    await expect(hunts.saveEvent(actor, { ...eggHunt(), maximumWinners: 4 })).rejects.toThrow('limits');
+    await expect(hunts.saveEvent(actor, { ...eggHunt(), maximumClaimsPerPlayer: 4 })).rejects.toThrow('limits');
+  });
+
+  it('accepts multiple distinct winners for the same complete answer set', async () => {
+    const event = await hunts.saveEvent(actor, { ...eggHunt(), verificationMode: 'ALL', maximumWinners: 2, codes });
+    events.push(event.id);
+    const submit = (player: string) => hunts.verify(event.slug, player, null, 'local', { codes });
+    await submit('A');
+    await expect(submit('A')).rejects.toThrow('claim limit');
+    await submit('B');
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ claimed: 2, completed: true });
+  });
+
+  it.each([1, 3, 6])('requires all %i codes in order', async (count) => {
+    const answers = Array.from({ length: count }, (_, i) => 'ANSWER-' + i);
+    const event = await hunts.saveEvent(actor, { ...eggHunt(), verificationMode: 'ALL', codes: answers });
+    events.push(event.id);
+    expect(await hunts.verify(event.slug, 'A', null, 'local', { codes: [...answers, 'EXTRA'] })).toEqual({ kind: 'incorrect' });
+    expect(await hunts.verify(event.slug, 'A', null, 'local', { codes: answers })).toEqual({ kind: 'success' });
+  });
+
+  it('keeps partial drafts private and rejects incomplete or duplicate published codes', async () => {
+    const input = { ...eggHunt(), codes: ['A', ''] };
+    await expect(hunts.saveEvent(actor, input)).rejects.toThrow('Fill every');
+    await expect(hunts.saveEvent(actor, { ...input, codes: ['A', ' a '] })).rejects.toThrow('unique');
+    const draft = await hunts.saveEvent(actor, { ...input, status: 'DRAFT' });
+    events.push(draft.id);
+    expect(draft.configured).toBe(false);
+    await expect(hunts.publicEvent(draft.slug)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('accepts historical ordered HMACs without a data backfill', async () => {
+    const event = await create();
+    const verificationHash = createHmac('sha256', process.env.HUNT_HMAC_KEY!)
+      .update(JSON.stringify(['hunt-codes', event.id, codes])).digest('hex');
+    await db.huntEvent.update({ where: { id: event.id }, data: { verificationHash, slots: { deleteMany: {} } } });
+    expect(await hunts.publicEvent(event.slug)).toMatchObject({ legacy: true, codeCount: 4 });
+    expect(await hunts.verify(event.slug, 'A', null, 'local', { codes })).toEqual({ kind: 'success' });
+  });
 
   it('manages password accounts, preserves permissions and revokes sessions after reset or deletion', async () => {
     const role = await db.role.upsert({ where: { name: 'admin' }, create: { name: 'admin' }, update: {} });
@@ -145,7 +255,7 @@ integration('Hunts with PostgreSQL transactions', () => {
     const event = await create();
     await hunts.verify(event.slug, 'player', null, 'local', { codes });
     const closed = (await hunts.adminEvents()).find((item) => item.id === event.id)!;
-    const { id, configured, updatedAt, deletedAt, ...fields } = closed;
+    const { id, configured, updatedAt, deletedAt, slots, claimed, legacy, codeCount, ...fields } = closed;
     const close = () => hunts.saveEvent(actor, { ...fields, status: 'CLOSED', updatedAt: updatedAt.toISOString() }, id);
     await close();
     await expect(close()).rejects.toMatchObject({ status: 409 });

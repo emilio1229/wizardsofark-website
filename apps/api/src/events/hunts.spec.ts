@@ -14,7 +14,7 @@ describe('Hunt validation and public API', () => {
     expect(parse(verificationInput, { codes: [' first-a ', ' second-b', 'THIRD-C ', 'last-d'] }))
       .toEqual({ codes: ['FIRST-A', 'SECOND-B', 'THIRD-C', 'LAST-D'] });
     for (const input of [
-      {}, { codes: ['A', 'B', 'C'] }, { codes: ['A', 'B', 'C', ' '] },
+      {}, { codes: [] }, { codes: ['A', 'B', 'C', ' '] },
       { codes: ['A', 'B', 'C', 'x'.repeat(33)] }, { codes: ['A', 'B', 'C', '<x>'] },
       { codes: ['A', 'B', 'C', 'D'], discordId: 'forged' },
     ]) expect(() => parse(verificationInput, input)).toThrow('Invalid event request');
@@ -47,7 +47,7 @@ describe('Hunt validation and public API', () => {
 
 describe('Hunt session and authorization', () => {
   const auth = { getUserFromSession: jest.fn() };
-  const hunts = { publicEvent: jest.fn(), verify: jest.fn(), adminEvents: jest.fn(), deleteEvent: jest.fn() };
+  const hunts = { publicEvent: jest.fn(), needsDiscordUsername: jest.fn(), verify: jest.fn(), adminEvents: jest.fn(), deleteEvent: jest.fn() };
   const controller = new HuntsController(
     hunts as unknown as HuntsService,
     auth as unknown as AuthService,

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Alert, Box, Button, Container, Divider, Stack, TextField, Typography } from '@mui/material';
+import { Alert, Box, Button, Container, Divider, LinearProgress, Stack, TextField, Typography } from '@mui/material';
 import { useParams } from 'react-router-dom';
 import { huntRequest, HuntRequestError, witnessLabels, type Claim, type Hunt } from '../../api/hunts';
 
-const blank = () => witnessLabels.map(() => '');
+
 const allowed = /^[A-Z0-9-]{1,32}$/;
-function ClaimPanel({ claim }: { claim: Claim }) {
+function ClaimPanel({ claim, legacy }: { claim: Claim; legacy: boolean }) {
   const [feedback, setFeedback] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -19,8 +19,8 @@ function ClaimPanel({ claim }: { claim: Claim }) {
   }
   return (
     <Stack spacing={2}>
-      <Typography ref={heading} tabIndex={-1} component="h2" variant="h4">The Familiar Has Been Found</Typography>
-      <Typography>All four sacred codes have been verified. Your discovery has been recorded by the Wizard Council.</Typography>
+      <Typography ref={heading} tabIndex={-1} component="h2" variant="h4">{legacy ? 'The Familiar Has Been Found' : 'Reward claimed'}</Typography>
+      <Typography>Correct answer! Your discovery has been recorded by the Wizard Council.</Typography>
       <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ sm: 'center' }}>
         <Typography component="code" sx={{ fontFamily: 'monospace', fontSize: 'clamp(1.1rem, 4vw, 1.65rem)', color: '#a9f3ff' }}>{claim.code}</Typography>
         <Button variant="outlined" onClick={copy}>Copy claim code</Button>
@@ -30,7 +30,7 @@ function ClaimPanel({ claim }: { claim: Claim }) {
       <Box component="ol" sx={{ pl: 3, m: 0, '& li': { mb: 1 } }}>
         <li>Copy your unique claim code.</li>
         <li>Open a private support ticket in the WoA Discord.</li>
-        <li>Include your claim code, character name, tribe name and screenshots of all four discoveries.</li>
+        <li>Include your claim code, character name, tribe name and screenshots of your discoveries.</li>
         <li>Await verification by the Wizard Council.</li>
       </Box>
       <Button variant="contained" href={claim.ticketUrl} sx={{ alignSelf: 'start' }}>Open Discord Ticket</Button>
@@ -69,8 +69,8 @@ function DiscordUsernameForm({ path, onClaim, onUnavailable }: {
 
   return (
     <Stack component="form" onSubmit={submit} spacing={2}>
-      <Typography component="h2" variant="h4">The Familiar Has Been Found</Typography>
-      <Typography>Your codes are correct. Enter your Discord username to receive your claim code.</Typography>
+      <Typography component="h2" variant="h4">Answer verified</Typography>
+      <Typography>Your answer is correct. Enter your Discord username to receive your claim code.</Typography>
       <TextField label="Discord username" required autoFocus autoComplete="off" value={username}
         onChange={(event) => setUsername(event.target.value)} inputProps={{ maxLength: 64, spellCheck: false }}
         helperText="Use the username on your Discord profile. You can include the @." />
@@ -91,7 +91,10 @@ function HuntChapter({ slug }: { slug: string }) {
   const path = '/events/' + encodeURIComponent(slug);
   const [event, setEvent] = useState<Hunt>();
   const [loadError, setLoadError] = useState('');
-  const [codes, setCodes] = useState(blank);
+  const individual = event?.verificationMode === 'INDIVIDUAL';
+  const inputCount = individual ? 1 : event?.codeCount ?? 0;
+  const [codes, setCodes] = useState<string[]>([]);
+  useEffect(() => setCodes(Array(inputCount).fill('')), [inputCount, individual]);
   const [needsDiscordUsername, setNeedsDiscordUsername] = useState(false);
   const [claim, setClaim] = useState<Claim | null>(null);
   const [browserReady, setBrowserReady] = useState(false);
@@ -117,9 +120,9 @@ function HuntChapter({ slug }: { slug: string }) {
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [path]);
   const eventActive = event?.status === 'ACTIVE';
-  const eventCompleted = Boolean(event?.completed);
+  const published = !!event;
   useEffect(() => {
-    if (!eventActive && !eventCompleted) return;
+    if (!published) return;
     const controller = new AbortController();
     void huntRequest<{ needsDiscordUsername: boolean }>(path + '/browser', { signal: controller.signal })
       .then((result) => {
@@ -130,7 +133,7 @@ function HuntChapter({ slug }: { slug: string }) {
       })
       .catch(() => { if (!controller.signal.aborted) setBrowserError(true); });
     return () => controller.abort();
-  }, [eventActive, eventCompleted, path]);
+  }, [eventActive, published, path]);
   useEffect(() => {
     if (!retryAt) return;
     const timer = window.setInterval(() => {
@@ -143,14 +146,15 @@ function HuntChapter({ slug }: { slug: string }) {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!browserReady || busy || retryAt || !codes.every((code) => allowed.test(code.trim()))) return;
+    if (!browserReady || busy || retryAt || codes.length !== inputCount || !codes.every((code) => allowed.test(code.trim()))) return;
     setBusy(true);
     setError('');
     try {
       await huntRequest(path + '/verify', { method: 'POST', body: JSON.stringify({ codes }) });
       setNeedsDiscordUsername(true);
       setBrowserError(false);
-      setCodes(blank());
+      setCodes(Array(inputCount).fill(''));
+      void huntRequest<Hunt>(path).then(setEvent).catch(() => undefined);
     } catch (reason) {
       if (reason instanceof HuntRequestError && reason.status === 429) {
         const time = Date.now();
@@ -159,6 +163,10 @@ function HuntChapter({ slug }: { slug: string }) {
       } else if (reason instanceof HuntRequestError && reason.status === 422) {
         setError('incorrect');
       } else if (reason instanceof HuntRequestError && reason.status === 409) {
+        setError(reason.message);
+        void huntRequest<{ needsDiscordUsername: boolean }>(path + '/browser')
+          .then((result) => { if (result.needsDiscordUsername) setNeedsDiscordUsername(true); })
+          .catch(() => undefined);
         try {
           setEvent(await huntRequest<Hunt>(path));
         } catch {
@@ -176,6 +184,7 @@ function HuntChapter({ slug }: { slug: string }) {
 
   if (!event) return <Container sx={{ py: 8 }}><Typography role="status">{loadError || 'Loading event…'}</Typography></Container>;
 
+  const remaining = Math.max(0, event.totalRewards - event.claimed);
   return (
     <Box sx={{
       background: 'radial-gradient(ellipse at 50% 4%, #302044 0%, #151025 38%, #0b0914 78%)',
@@ -209,24 +218,34 @@ function HuntChapter({ slug }: { slug: string }) {
             </Typography>
           </Stack>
 
-          {!claim && !needsDiscordUsername && event.completed && (
-            <Alert severity="info"><strong>This event has already been completed.</strong><br />The Lost Familiar has been found. Thank you to everyone who took part.</Alert>
+          {individual && <Stack spacing={1} role="status">
+            <Typography>Event status · {event.status}</Typography>
+            <Typography>{event.totalRewards} total rewards · {event.claimed} claimed · {remaining} remaining</Typography>
+            <LinearProgress variant="determinate" aria-label="Rewards claimed"
+              value={100 * event.claimed / event.totalRewards} />
+          </Stack>}
+          {!claim && !needsDiscordUsername && (event.completed || !remaining) && (
+            <Alert severity="info"><strong>{event.completed ? 'This event has already been completed.' : 'No rewards remaining.'}</strong><br />All rewards have been claimed.</Alert>
           )}
           {!claim && !event.completed && ['CLOSED', 'ARCHIVED'].includes(event.status) && (
-            <Alert severity="info"><strong>The familiar has returned to the shadows.</strong><br />This chapter has concluded. Thank you to everyone who explored the realms.</Alert>
+            <Alert severity="info"><strong>{event.legacy ? 'The familiar has returned to the shadows.' : 'This event has ended.'}</strong><br />This chapter has concluded. Thank you to everyone who explored the realms.</Alert>
           )}
           {browserError && !claim && eventActive && <Alert severity="warning">Verification could not be prepared. Reload the page to try again.</Alert>}
-          {claim ? <ClaimPanel claim={claim} /> : needsDiscordUsername ? (
+          {claim ? <Stack spacing={2}>
+            <ClaimPanel claim={claim} legacy={event.legacy} />
+            {eventActive && remaining > 0 && event.maximumClaimsPerPlayer > 1 &&
+              <Button onClick={() => { setClaim(null); setNeedsDiscordUsername(false); }}>I saved my claim code · Enter another answer</Button>}
+          </Stack> : needsDiscordUsername ? (
             <DiscordUsernameForm path={path} onClaim={setClaim} onUnavailable={() => {
               setNeedsDiscordUsername(false);
-              setEvent((current) => current && { ...current, status: 'CLOSED', completed: true });
+              void huntRequest<Hunt>(path).then(setEvent).catch(() => undefined);
             }} />
-          ) : event.status === 'ACTIVE' ? (
+          ) : event.status === 'ACTIVE' && remaining > 0 ? (
             <Stack component="form" onSubmit={submit} spacing={2}>
-              <Typography component="h2" variant="h4">Enter the sacred codes</Typography>
-              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
-                {witnessLabels.map((label, index) => (
-                  <TextField key={label} id={'sacred-code-' + index} label={label} value={codes[index]} required autoComplete="off"
+              <Typography component="h2" variant="h4">{inputCount === 1 ? 'Enter your answer' : 'Enter the sacred codes'}</Typography>
+              <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: inputCount === 1 ? '1fr' : 'repeat(2, minmax(0, 1fr))' }, gap: 2 }}>
+                {codes.map((_, index) => (
+                  <TextField key={index} id={'sacred-code-' + index} label={event.legacy ? witnessLabels[index] : individual ? 'Verification code' : 'Verification code ' + (index + 1)} value={codes[index]} required autoComplete="off"
                     inputProps={{ maxLength: 64, spellCheck: false, autoCapitalize: 'characters' }}
                     error={Boolean(codes[index].trim()) && !allowed.test(codes[index].trim())}
                     helperText={Boolean(codes[index].trim()) && !allowed.test(codes[index].trim()) ? 'Use up to 32 letters, numbers or hyphens.' : undefined}
@@ -234,10 +253,10 @@ function HuntChapter({ slug }: { slug: string }) {
                     onBlur={() => setCodes((current) => current.map((code, i) => i === index ? code.trim() : code))} />
                 ))}
               </Box>
-              {error && <Alert severity="error">{error === 'incorrect' ? <><strong>The seal remains unbroken.</strong><br />One or more sacred codes are incorrect. Review your discoveries and try again.</> : error}</Alert>}
+              {error && <Alert severity="error">{error === 'incorrect' ? <><strong>The seal remains unbroken.</strong><br />Incorrect answer. Review your discoveries and try again.</> : error}</Alert>}
               {retryAt > 0 && <Alert severity="warning">Too many attempts. <span aria-live="off">Try again in {Math.max(0, Math.ceil((retryAt - now) / 1000))} seconds.</span></Alert>}
-              <Button type="submit" variant="contained" sx={{ alignSelf: 'start' }} disabled={!browserReady || busy || retryAt > 0 || !codes.every((code) => allowed.test(code.trim()))}>
-                {busy ? 'Validating…' : 'Validate Sacred Codes'}
+              <Button type="submit" variant="contained" sx={{ alignSelf: 'start' }} disabled={!browserReady || busy || retryAt > 0 || codes.length !== inputCount || !codes.every((code) => allowed.test(code.trim()))}>
+                {busy ? 'Validating…' : event.legacy ? 'Validate Sacred Codes' : 'Submit Answer'}
               </Button>
             </Stack>
           ) : event.status === 'SCHEDULED' ? (
