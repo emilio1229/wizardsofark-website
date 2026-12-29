@@ -145,23 +145,6 @@ const COUNCIL_SEEDS = [
     angle: 135,
     sortOrder: 5,
   },
-  {
-    id: 'high-wizard-doxo',
-    name: 'Doxo',
-    title: 'High Wizard',
-    role: 'High Wizards',
-    tagline: 'Tickets & player support',
-    avatar: '/assets/council/doxo.png',
-    portrait: '/assets/council/doxo.png',
-    energyColor: '#FF9F43',
-    bio: 'Ticket handling, player support, and enforcement of cluster rules.',
-    responsibilities: ['Ticket handling', 'Player support', 'Rule enforcement'],
-    accessLevel: 'Moderator',
-    status: 'online',
-    quote: null,
-    angle: -135,
-    sortOrder: 7,
-  },
 ];
 
 async function seedMaps() {
@@ -240,6 +223,8 @@ async function seedSettings() {
 
 async function main() {
   await seedMaps();
+  // Remove the retired Doxo council entry from existing databases.
+  await prisma.councilMember.deleteMany({ where: { id: 'high-wizard-doxo' } });
   await seedCouncil();
   await seedSettings();
   await prisma.role.upsert({
