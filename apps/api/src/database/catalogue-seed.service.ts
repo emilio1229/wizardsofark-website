@@ -138,23 +138,6 @@ const COUNCIL_SEEDS = [
     angle: 135,
     sortOrder: 5,
   },
-  {
-    id: 'high-wizard-doxo',
-    name: 'Doxo',
-    title: 'High Wizard',
-    role: 'High Wizards',
-    tagline: 'Tickets & player support',
-    avatar: '/assets/council/doxo.png',
-    portrait: '/assets/council/doxo.png',
-    energyColor: '#FF9F43',
-    bio: 'Ticket handling, player support, and enforcement of cluster rules.',
-    responsibilities: ['Ticket handling', 'Player support', 'Rule enforcement'],
-    accessLevel: 'Moderator',
-    status: 'online',
-    quote: null,
-    angle: -135,
-    sortOrder: 7,
-  },
 ] as const;
 
 /** Ensures maps/council exist even if start.sh seed was skipped by a Railway start-command override. */
@@ -165,6 +148,9 @@ export class CatalogueSeedService implements OnModuleInit {
   constructor(private readonly prisma: PrismaService) {}
 
   async onModuleInit(): Promise<void> {
+    // Remove the retired Doxo council entry from existing production databases.
+    await this.prisma.councilMember.deleteMany({ where: { id: 'high-wizard-doxo' } });
+
     const [mapCount, councilCount] = await Promise.all([
       this.prisma.arkMap.count(),
       this.prisma.councilMember.count(),
