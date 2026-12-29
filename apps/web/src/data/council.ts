@@ -103,21 +103,6 @@ export const councilMembers: CouncilMember[] = [
     status: 'online',
     angle: 135,
   },
-  {
-    id: 'high-wizard-doxo',
-    name: 'Doxo',
-    title: 'High Wizard',
-    role: 'High Wizards',
-    tagline: 'Tickets & player support',
-    avatar: councilImagePath('doxo.png'),
-    portrait: councilImagePath('doxo.png'),
-    energyColor: '#FF9F43',
-    bio: 'Ticket handling, player support, and enforcement of cluster rules.',
-    responsibilities: ['Ticket handling', 'Player support', 'Rule enforcement'],
-    accessLevel: 'Moderator',
-    status: 'online',
-    angle: -135,
-  },
 ];
 
 export const councilPrinciples = [
